@@ -1404,6 +1404,92 @@ def main():
               "def api_draft_save(")[1].split("def api_draft_delete(")[0],
           "draft PUT must normalize the attributes it stores")
 
+    # 36. v69 a category must be a final (leaf) one: the Quest 3S draft
+    # saved 184645 ("Standalone VR Headsets"), a parent, and eBay
+    # refused the publish with error 25005. Suggest offered parents
+    # because get_category_suggestions returns leaf suggestions plus
+    # each suggestion's ancestor nodes, and the old recursive walk
+    # collected every ancestor id as a pick — three Suggest picks in
+    # a row were all parents. And a saved offer is a snapshot of the
+    # category it was created with: the snapshot rules covered policy
+    # (v34), condition (v35), and quantity (v63) but NOT category,
+    # so every retry re-published the stale 184645 offer even after
+    # he picked a new category, and 25005 was not in the
+    # publish-failure discard set.
+    check("leaf check uses get_category_subtree with a 24h cache",
+          "def _category_is_leaf(" in py and
+          "get_category_subtree" in py and
+          "_leaf_cache" in py and "time.time() + 86400" in py.split(
+              "def _category_is_leaf(")[1].split(
+              "def _suggestion_leaf_categories(")[0],
+          "helper must call the subtree endpoint and cache like aspects")
+    check("leaf is no child nodes, unknown category is not a leaf",
+          'children = node.get("childCategoryTreeNodes")' in py and
+          "result = not children" in py and
+          "if resp.status_code in (400, 404):" in py,
+          "a parent has children, a bad id is not a leaf")
+    check("Suggest parses only the suggestion leaves, never ancestors",
+          "def _suggestion_leaf_categories(" in py and
+          'payload.get("categorySuggestions")' in py and
+          'cat.get("categoryId"' in py,
+          "suggestions must come from categorySuggestions[].category")
+    check("Suggest endpoint uses the leaf parse with a verified fallback",
+          "_suggestion_leaf_categories(payload)" in py.split(
+              "def api_ebay_category_suggest(")[1].split(
+              "def api_ebay_category_leaf(")[0] and
+          "_category_is_leaf(cid) is True" in py.split(
+              "def api_ebay_category_suggest(")[1].split(
+              "def api_ebay_category_leaf(")[0],
+          "endpoint must offer leaves, falling back to walk plus leaf check")
+    check("leaf endpoint exists for the listing page",
+          "def api_ebay_category_leaf(" in py and
+          '"is_leaf": _category_is_leaf(category_id)' in py,
+          "page needs a live leaf answer for a saved or typed category")
+    check("pre-publish check blocks a non-leaf category",
+          '"That category is not a final one. Tap Suggest next to "' in py and
+          '"the category field and pick one from the list."' in py,
+          "readiness must name the fix before any eBay state changes")
+    check("failed leaf check is a note, never a block",
+          '"Could not check whether that category is a final one, "' in py,
+          "an unreachable Taxonomy API must not block the listing")
+    check("AI prompt requires a final category",
+          "It must be a final category" in py and
+          "leave the category blank" in py,
+          "Gemini must not offer a parent path")
+    check("listing page has the leaf warning by the category field",
+          'id="cat-leaf-warning" class="error hidden"' in html,
+          "warning must sit next to the category number")
+    check("warning is checked on open, on edit, and cleared on a pick",
+          "if (pre.category_id) checkCategoryLeaf();" in js and
+          "checkCategoryLeaf(); /* v69: a typed number can be a parent too */" in js and
+          '$("cat-leaf-warning").classList.add("hidden");' in js,
+          "prefill, change handler, and Suggest pick must drive the warning")
+    check("warning text is plain and names Suggest",
+          '"This is not a final category. Tap Suggest and pick one from the list."' in js,
+          "warning must say what to do, in plain words")
+    check("category snapshot is recorded at offer creation",
+          'd["ebay_offer_category"] = category_id' in py.split(
+              "def _do_publish(")[1].split(
+              "def api_ebay_fulfillment_policies(")[0],
+          "fresh offers must record their category like policy and quantity")
+    check("category change discards the saved offer",
+          'recorded_category = (d.get("ebay_offer_category") or "").strip()' in py and
+          "recorded_category != category_id:" in py,
+          "a changed category must create fresh, not reuse the snapshot")
+    check("25002 reuse records the offer category from eBay",
+          '_cat = str(offers[0].get("categoryId") or "").strip()' in py,
+          "a reused offer must record the category eBay reports")
+    check("discard forgets the recorded category",
+          'd.pop("ebay_offer_category", None)' in py,
+          "a discarded offer must not leave its category behind")
+    check("25005 joins the publish-failure discard set",
+          'exc_id in ("25007", "25604", "25021", "25005")' in py and
+          '"25005" in low_publish' in py,
+          "a 25005 failure must discard the stale offer like 25007 does")
+    check("25005 still directs to Suggest when eBay returns it",
+          '"eBay did not accept that category. Tap Suggest next to the category "' in py,
+          "the 25005 message must survive the discard change")
+
     print()
     return 1 if FAILURES else 0
 

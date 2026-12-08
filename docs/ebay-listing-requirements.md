@@ -1974,3 +1974,121 @@ remembers the open draft.
   code commit (check 21 guards it). Release order is the v59 order
   (tag first, wait for CI to publish the asset, only then commit
   version.json).
+
+## v69: a category must be a final (leaf) one, and a changed category must reach eBay
+- The report (Dec 7, v1.66, screenshots): he tried to list his Meta
+  Quest 3S headset. The app had saved category 184645 ("Standalone
+  VR Headsets"). eBay refused the publish with error 25005: "The
+  eBay listing associated with the inventory item, or the
+  unpublished offer has an invalid category ID. The category
+  selected is not a leaf category." 184645 is a parent category
+  with subcategories under it; eBay only accepts a leaf (final)
+  category for a listing. The app learned this only at publish
+  time — nothing validated the category before.
+- He DID tap Suggest and pick a category — that was the 3rd one he
+  tried, and all three failed. So the Suggest list itself offered
+  non-leaf categories in the live flow, not just in theory.
+- Cause, two parts. First, the Suggest endpoint called eBay's
+  get_category_suggestions and extracted IDs with
+  _find_category_ids, which recursively walks the whole response
+  collecting every categoryId it finds. Per eBay's own Taxonomy API
+  docs, getCategorySuggestions returns leaf nodes, and each
+  suggestion carries its ancestor nodes
+  (categoryTreeNodeAncestors, each with categoryId/categoryName).
+  The walk collected the ancestors as picks, so a Suggest list
+  could be mostly parents. A demo run against a payload built
+  exactly from eBay's documented shape returned 7 ids from 2
+  suggestions, including parents 260325 ("Watches"), 14339, 178830,
+  and 1 ("Collectibles"). There was no leaf handling anywhere in
+  the app. The category can arrive from the AI identify (Gemini
+  returns a category ID and can pick a parent from its knowledge),
+  from a Suggest pick, or from manual entry, and nothing validated
+  leaf status at save/pick time. The pre-publish check
+  (_listing_readiness) checked the category was set but not that it
+  was a leaf.
+- Second, the stale offer. _do_publish step 3 reuses a saved
+  ebay_offer_id and never updates the offer with the current data.
+  Snapshot-discard rules existed for policy (v34,
+  ebay_offer_fulfillment_id), condition (v35,
+  ebay_offer_condition), and quantity (v63, ebay_offer_quantity),
+  but NO rule for category and no ebay_offer_category was recorded
+  anywhere. The offer ID is persisted IMMEDIATELY, before publish
+  (v30 F3 comment), so his first failed 25005 publish left an
+  unpublished offer saved in the draft. The publish-failure
+  discard set was exactly ("25007", "25604", "25021") — 25005 was
+  NOT in it. So every retry re-published the stale 184645 offer;
+  his 3 category picks saved to the draft (the Suggest pick handler
+  does save) but were never sent. The leaf fix alone would NOT have
+  unblocked him.
+- Fix, leaf validation: a new helper _category_is_leaf uses
+  get_category_subtree
+  (commerce/taxonomy/v1/category_tree/0/get_category_subtree?category_id=X)
+  — a category is a leaf when its subtree node has no
+  childCategoryTreeNodes (a 400/404 means the id is not a real
+  category, so not a leaf; any other failure returns None and is
+  never cached, so the check fails open). The result is cached for
+  24h, like _category_aspects (v8 precedent). Suggest now parses
+  only categorySuggestions[].category (deduped, in eBay's order);
+  when no suggestions parse out it falls back to the old walk plus
+  a leaf check per id, so the list can never be a parent. A new
+  endpoint GET /api/ebay/category-leaf?category_id=X returns
+  {"category_id", "is_leaf"}. The pre-publish check blocks a
+  non-leaf with "That category is not a final one. Tap Suggest
+  next to the category field and pick one from the list." before
+  any inventory item or offer is created; a failed check is a note,
+  never a block. The AI prompt now requires a final category and
+  says to leave the category blank if unsure, so Suggest fills it.
+  The listing page shows a warning under the category field when a
+  saved or typed category is not final: "This is not a final
+  category. Tap Suggest and pick one from the list." It is checked
+  when a draft opens, when the number changes, and cleared on a
+  Suggest pick (a pick is a leaf by construction); a slow reply for
+  an old number never overwrites the warning for the current one.
+- Fix, stale offer: the offer creation records ebay_offer_category,
+  and the 25002-reuse path records it from eBay's returned offer
+  (the Inventory API Offer resource carries categoryId, verified in
+  the docs; left untouched when eBay does not report it). A
+  category change discards the saved offer, same v34/v35/v63
+  pattern, so a category change creates a fresh offer carrying the
+  new category. 25005 joins the publish-failure discard set, so a
+  25005 failure discards the stale offer and the next attempt
+  creates fresh instead of re-publishing the same stale offer
+  forever. _discard_offer forgets the recorded category. The 25005
+  plain message still directs him to Suggest when eBay returns it.
+- Residual wart: on his EXISTING draft (saved offer, no recorded
+  category), the first List after picking a leaf still fails once
+  with 25005 on the stale offer — that failure discards it, so the
+  second List succeeds. "Discard when unrecorded" was deliberately
+  NOT added: it would break the v34/v35/v63 precedent of
+  preserving reuse for old drafts.
+- Tests: tests/test_category_leaf.py (39 checks: the leaf helper
+  against mocked subtree responses, leaf vs parent vs empty
+  children vs wrapped shape vs 400/404 vs 500 vs network failure
+  vs caching; the suggestion parse against a documented-shape
+  payload with ancestors excluded including 184645; the Suggest
+  endpoint leaves only, 184645 excluded, fallback walk plus leaf
+  filter, cap 12; the leaf endpoint true/false/null/400;
+  readiness blocking a non-leaf with the plain message, leaf
+  passing, unknown as a note, missing category keeping the old
+  message; prompt text; _plain_ebay_error 25005 still directing to
+  Suggest; the publish chain — recorded-category mismatch discards
+  and creates fresh with the leaf, match reuses, no recorded value
+  preserves reuse, fresh offer records its category, 25002 reuse
+  records categoryId from GET offer and leaves it untouched when
+  unreported, the full 25005 sequence with the leaf check
+  unavailable on the first attempt, the existing-draft unblocked
+  sequence, other failures keeping the offer),
+  tests/category-leaf.test.js (19 checks: warning hidden with no
+  category and with a leaf, showing with the plain Suggest message
+  for a saved parent 184645, quiet on a failed check, re-checked
+  on a manual edit, cleared on a Suggest pick, stale-reply guard),
+  fit_check.py check 36 (subtree call plus 24h cache, leaf shape,
+  Suggest parse, endpoint fallback, leaf endpoint, readiness block,
+  failed-check note, prompt wording, template warning, client
+  wiring, warning text, category snapshot record/discard/25002,
+  discard forgets the category, 25005 in the discard set, 25005
+  message surviving).
+- Release note: build.gradle.kts must be bumped to 69/1.68 in the
+  code commit (check 21 guards it). Release order is the v59 order
+  (tag first, wait for CI to publish the asset, only then commit
+  version.json).

@@ -239,7 +239,7 @@ Rules:
 - Title: 80 characters max. Buyer search keywords first. No ALL CAPS, no hype words like RARE!!! or L@@K.
 - Description: 2 to 4 short factual sentences: what it is (maker, model or pattern name, era, materials, colors, visible markings, shape). Measurements only if visible. Never invent measurements, marks, or brands you cannot see. If you are unsure about the maker, say so.
 - CONDITION RULE (strict, never break it): Do NOT describe, assess, or speculate about the item's condition in any way. Never write claims like "no chips", "no cracks", "good condition", "great shape", "mint", "appears to be in excellent condition", or anything similar. You cannot hold the item or see every angle, so any condition claim would be a guess, and a wrong guess misleads the buyer. The seller states the condition separately. Leave condition out of the description entirely.
-- Category: the most specific eBay category path you can, for example "Collectibles > Decorative Collectibles > Plates".
+- Category: the most specific eBay category path you can, for example "Collectibles > Decorative Collectibles > Plates". It must be a final category, one with no smaller categories under it — eBay refuses a listing in a parent category. If you are not sure the category is final, leave the category blank.
 - Attributes: key/value item specifics buyers filter by (Brand, Model, Era, Material, Color...). Use "Unknown" instead of guessing — except for Brand: if the item has no brand, write "Unbranded", which is eBay's word for an item with no brand. Each value must be 65 characters or less — eBay refuses any longer value, so keep lists short.
 
 Return ONLY valid JSON, no markdown fences, exactly this shape:
@@ -1055,6 +1055,92 @@ def _category_conditions(category_id):
     return result
 
 
+# v69: cache of category_id -> (expires_at, is_leaf or None). A category
+# is a leaf (final) when the Taxonomy API's subtree for it has no child
+# nodes. eBay only accepts leaf categories for a listing, and a parent
+# saved into a draft is refused at publish with error 25005 — the live
+# v1.66 failure on his Quest 3S draft (184645, "Standalone VR Headsets",
+# a parent). Cached 24 hours per category, like aspects and conditions.
+_leaf_cache = {}
+
+
+def _category_is_leaf(category_id):
+    """True when the category is a final (leaf) category, False when it
+    is a parent or eBay does not know it at all, None when eBay could
+    not be reached or the response was unusable — callers must fall
+    back to letting eBay decide at publish instead of blocking the user
+    on a failed check. Uses get_category_subtree: a leaf's subtree
+    holds only that node (no childCategoryTreeNodes); a parent's holds
+    its children. A 400/404 means the id is not a usable category at
+    all, so that is False, not None. None is never cached, so a
+    transient failure retries on the next check.
+    """
+    cid = str(category_id).strip()
+    if not cid:
+        return None
+    hit = _leaf_cache.get(cid)
+    if hit and hit[0] > time.time():
+        return hit[1]
+    try:
+        token = _app_token()
+        resp = requests.get(
+            EBAY_API + "/commerce/taxonomy/v1/category_tree/0/"
+            "get_category_subtree",
+            headers={"Authorization": "Bearer " + token},
+            params={"category_id": cid},
+            timeout=30)
+    except (requests.RequestException, RuntimeError):
+        return None
+    if resp.status_code in (400, 404):
+        _leaf_cache[cid] = (time.time() + 86400, False)
+        return False
+    if resp.status_code != 200:
+        return None
+    try:
+        body = resp.json()
+        node = body.get("categoryTreeNode") \
+            if isinstance(body, dict) else None
+        if not isinstance(node, dict):
+            node = body
+        if not isinstance(node, dict):
+            return None
+        children = node.get("childCategoryTreeNodes")
+        result = not children
+    except (AttributeError, TypeError, ValueError):
+        return None
+    _leaf_cache[cid] = (time.time() + 86400, result)
+    return result
+
+
+def _suggestion_leaf_categories(payload):
+    """Leaf categories from a get_category_suggestions response, as a
+    list of (id, name) in eBay's order, deduped. eBay's own docs say the
+    call returns leaf nodes, and each suggestion carries its ancestor
+    nodes (categoryTreeNodeAncestors) with their own ids — so the
+    suggestions themselves are read from categorySuggestions[].category
+    and the ancestors are never collected. The old recursive walk over
+    the whole response collected every ancestor id as a pick, which is
+    how three Suggest picks in a row were all parents (live v1.66).
+    Returns [] when the shape is unexpected; the caller falls back to
+    the walk plus a leaf check instead of offering nothing.
+    """
+    out, seen = [], set()
+    if not isinstance(payload, dict):
+        return out
+    for s in (payload.get("categorySuggestions") or []):
+        if not isinstance(s, dict):
+            continue
+        cat = s.get("category") or {}
+        if not isinstance(cat, dict):
+            continue
+        cid = str(cat.get("categoryId", "")).strip()
+        cname = str(cat.get("categoryName", "")).strip()
+        if cid and cname and cid not in seen:
+            seen.add(cid)
+            out.append((cid, cname))
+    return out
+
+
 def _normalize_brand(attributes):
     """Map a Brand of "Unknown" to eBay's "Unbranded". Pure function.
 
@@ -1296,14 +1382,44 @@ def api_ebay_category_suggest():
         return jsonify({"error": f"Could not reach eBay: {exc}"}), 502
     if resp.status_code != 200:
         return jsonify({"error": _plain_ebay_error(resp)}), 502
-    found, seen = [], set()
-    _find_category_ids(resp.json(), found)
-    suggestions = []
-    for cid, cname in found:
-        if cid not in seen:
-            seen.add(cid)
-            suggestions.append({"id": cid, "name": cname})
-    return jsonify({"suggestions": suggestions[:12]})
+    # v69: only leaf categories are offered. The suggestions themselves
+    # are the leaves (eBay's docs guarantee it); the ancestors riding
+    # along in the response must never become picks — the old walk
+    # collected them, and three Suggest picks in a row were all parents
+    # (live v1.66, error 25005 at publish). If the shape is ever
+    # unexpected and no suggestions parse out, fall back to the walk
+    # with each id verified as a leaf, so a strange response still
+    # offers leaves instead of nothing or parents.
+    payload = resp.json()
+    found = _suggestion_leaf_categories(payload)
+    if not found:
+        walked, seen = [], set()
+        _find_category_ids(payload, walked)
+        for cid, cname in walked:
+            if cid not in seen:
+                seen.add(cid)
+                if _category_is_leaf(cid) is True:
+                    found.append((cid, cname))
+    suggestions = [{"id": cid, "name": cname} for cid, cname in found[:12]]
+    return jsonify({"suggestions": suggestions})
+
+
+@app.route("/api/ebay/category-leaf", methods=["GET"])
+def api_ebay_category_leaf():
+    """Is this category a final (leaf) one? Used by the listing page
+    to flag a saved or typed category the moment it is set, instead of
+    waiting for eBay to refuse it at publish (error 25005).
+
+    Returns {"category_id": ..., "is_leaf": true|false|null}; null means
+    eBay could not be reached or the answer was unusable, and the page
+    stays quiet — the pre-publish check is the backstop, and it notes
+    the failed check rather than blocking.
+    """
+    category_id = str(request.args.get("category_id", "") or "").strip()
+    if not category_id:
+        return jsonify({"error": "Pick an eBay category first."}), 400
+    return jsonify({"category_id": category_id,
+                    "is_leaf": _category_is_leaf(category_id)})
 
 
 @app.route("/api/ebay/category-aspects", methods=["POST"])
@@ -1837,6 +1953,9 @@ def _discard_offer(d, token):
     # v63: same for the recorded quantity, so a later quantity change
     # is judged against the new offer, not a discarded one.
     d.pop("ebay_offer_quantity", None)
+    # v69: same for the recorded category, so a later category change
+    # is judged against the new offer, not a discarded one.
+    d.pop("ebay_offer_category", None)
     _save_draft(d)
 
 
@@ -1910,6 +2029,21 @@ def _listing_readiness(d, f, token):
             problems.append("Set a quantity of 1 or more before listing.")
     if not category_id:
         problems.append("Pick an eBay category first (tap Suggest).")
+    # v69: a parent category saved into the draft must be caught here,
+    # before any inventory item or offer is created — eBay refuses it
+    # at publish with error 25005 (live v1.66: 184645 "Standalone VR
+    # Headsets" on the Quest 3S draft). A failed check never blocks:
+    # it is a note, and eBay decides at publish.
+    if category_id:
+        leaf = _category_is_leaf(category_id)
+        if leaf is False:
+            problems.append(
+                "That category is not a final one. Tap Suggest next to "
+                "the category field and pick one from the list.")
+        elif leaf is None:
+            notes.append(
+                "Could not check whether that category is a final one, "
+                "so eBay will decide at publish.")
     if not (fulfillment_id and payment_id and return_id):
         problems.append("The three policy numbers are missing. Add them in .env "
                         "or type them in the boxes (setup guide: Connect eBay).")
@@ -2211,6 +2345,19 @@ def _do_publish(d, f, ship_from=None):
         if recorded_quantity is not None and recorded_quantity != quantity:
             _discard_offer(d, token)
             offer_id = None
+    # v69: same snapshot rule for category. A saved offer predates a
+    # category change, and publish validates the offer's snapshot
+    # (error 25005 names "the inventory item, or the unpublished
+    # offer"), so reusing it would publish the OLD category, not the
+    # current one — discard it and create fresh below. Drafts saved
+    # before v69 carry no recorded category, so the comparison is
+    # skipped and reuse is preserved; a 25005 failure still discards
+    # via the publish-failure set below, so a stale offer can never
+    # survive a failed publish and block the retry forever.
+    recorded_category = (d.get("ebay_offer_category") or "").strip()
+    if offer_id and recorded_category and recorded_category != category_id:
+        _discard_offer(d, token)
+        offer_id = None
     # v63: a reused offer (25002 below) publishes its own saved
     # quantity, not the requested one — the finalize records that
     # instead, so the draft never claims a quantity eBay does not
@@ -2256,6 +2403,9 @@ def _do_publish(d, f, ship_from=None):
             # v63: same for the quantity, so a later quantity change
             # discards it instead of publishing the old quantity.
             d["ebay_offer_quantity"] = quantity
+            # v69: same for the category, so a later category change
+            # discards it instead of publishing the old category.
+            d["ebay_offer_category"] = category_id
         except RuntimeError as exc:
             # v30 (audit F3): if eBay says an offer already exists for this
             # SKU (25002-style), reuse it instead of failing the retry.
@@ -2292,6 +2442,13 @@ def _do_publish(d, f, ship_from=None):
                 if isinstance(_aq, int) and _aq >= 1:
                     d["ebay_offer_quantity"] = _aq
                     offer_reused_quantity = _aq
+                # v69: same for the reused offer's category, when eBay
+                # reports it — the GET offer response carries categoryId
+                # on the offer record. When eBay does not report it,
+                # leave any recorded value untouched rather than guessing.
+                _cat = str(offers[0].get("categoryId") or "").strip()
+                if _cat:
+                    d["ebay_offer_category"] = _cat
         # v30 (audit F3): persist the offer ID IMMEDIATELY, before publish,
         # so a publish failure cannot orphan the offer and block the retry.
         d["ebay_offer_id"] = offer_id
@@ -2306,11 +2463,14 @@ def _do_publish(d, f, ship_from=None):
         # suspect (a stale snapshot — the publish used saved offer
         # state, not the current data). v35 adds 25021 (bad condition
         # for the category) to the same set: a reused offer can carry
-        # the old condition snapshot. Discard it so the NEXT attempt
-        # creates a fresh offer instead of re-publishing the same stale
-        # one forever. Other failures keep the F3 reuse protection
-        # intact, and a live listing is never touched (_discard_offer
-        # guards it; listing_id is unset on this path in any case).
+        # the old condition snapshot. v69 adds 25005 (bad category for
+        # the offer): a reused offer can carry the old category
+        # snapshot, and without this the same stale offer is
+        # re-published forever. Discard it so the NEXT attempt creates
+        # a fresh offer instead of re-publishing the same stale one
+        # forever. Other failures keep the F3 reuse protection intact,
+        # and a live listing is never touched (_discard_offer guards it;
+        # listing_id is unset on this path in any case).
         low_publish = str(exc).lower()
         # v35: match the structured errorId too, not just message text
         # (a _plain_ebay_error message carries "(error 25021)", but a
@@ -2318,9 +2478,9 @@ def _do_publish(d, f, ship_from=None):
         # way; plain RuntimeErrors have no error_id and fall back to
         # the message sniff below).
         exc_id = str(getattr(exc, "error_id", "") or "")
-        if (exc_id in ("25007", "25604", "25021")
+        if (exc_id in ("25007", "25604", "25021", "25005")
                 or "25007" in low_publish or "25604" in low_publish
-                or "25021" in low_publish):
+                or "25021" in low_publish or "25005" in low_publish):
             _discard_offer(d, token)
         # v32: same 25007 naming as the offer step above.
         if "25007" in str(exc).lower():

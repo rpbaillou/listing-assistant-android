@@ -3124,6 +3124,9 @@ async function prefillListing(opts) {
   /* A restored category number also restores its required-details
      section (prefilled from the draft's saved specifics). */
   if (pre.category_id) loadCategoryAspects();
+  /* v69: a restored number can be a parent saved before this fix (the
+     Quest 3S draft's 184645) — flag it on open, not at List time. */
+  if (pre.category_id) checkCategoryLeaf();
   /* v49: the collapsed-row summaries follow the restored values. */
   updateListingSummaries();
 }
@@ -3181,6 +3184,9 @@ $("btn-cat-suggest").addEventListener("click", async () => {
         cs.textContent = "Saved category: " + s.name;
         cs.classList.remove("hidden");
         box.classList.add("hidden");
+        /* v69: a Suggest pick is a leaf by construction (the server
+           only offers leaves now), so any earlier warning goes away. */
+        $("cat-leaf-warning").classList.add("hidden");
         loadCategoryAspects(); /* v8: fetch what eBay requires for this category */
         fetchCategoryConditions(); /* v35: fetch what conditions this category takes */
         await saveDraft(); /* v29: a Suggest pick saves immediately, through the draft autosave */
@@ -3191,6 +3197,36 @@ $("btn-cat-suggest").addEventListener("click", async () => {
     box.innerHTML = "<p class='error'>" + esc(e.message) + "</p>";
   }
 });
+
+/* v69: a saved or typed category can be a parent, which eBay refuses
+   at publish with error 25005 (live v1.66: 184645 "Standalone VR
+   Headsets" on the Quest 3S draft, after three Suggest picks that
+   were all parents). Check the moment the category is set or the
+   page opens with one, and say so plainly next to the field. A
+   failed check stays quiet — the pre-publish check is the backstop.
+   Only the newest check owns the answer, so a slow reply for an old
+   number never overwrites the warning for the current one. */
+let catLeafSeq = 0;
+async function checkCategoryLeaf() {
+  const warn = $("cat-leaf-warning");
+  const cid = $("p-category").value.trim();
+  if (!cid) { warn.classList.add("hidden"); return; }
+  const seq = ++catLeafSeq;
+  let data;
+  try {
+    data = await api("/api/ebay/category-leaf?category_id=" +
+      encodeURIComponent(cid));
+  } catch (e) {
+    data = null;
+  }
+  if (seq !== catLeafSeq) return;
+  if (data && data.is_leaf === false) {
+    warn.textContent = "This is not a final category. Tap Suggest and pick one from the list.";
+    warn.classList.remove("hidden");
+  } else {
+    warn.classList.add("hidden");
+  }
+}
 
 /* v8: also check when a category number is typed in by hand. */
 /* v29: a hand-edited number hides the saved-name line (the name belongs
@@ -3207,6 +3243,7 @@ $("p-category").addEventListener("change", () => {
   onCategoryEdited();
   loadCategoryAspects();
   fetchCategoryConditions(); /* v35 */
+  checkCategoryLeaf(); /* v69: a typed number can be a parent too */
 });
 $("p-category").addEventListener("input", onCategoryEdited);
 
