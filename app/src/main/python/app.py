@@ -240,7 +240,7 @@ Rules:
 - Description: 2 to 4 short factual sentences: what it is (maker, model or pattern name, era, materials, colors, visible markings, shape). Measurements only if visible. Never invent measurements, marks, or brands you cannot see. If you are unsure about the maker, say so.
 - CONDITION RULE (strict, never break it): Do NOT describe, assess, or speculate about the item's condition in any way. Never write claims like "no chips", "no cracks", "good condition", "great shape", "mint", "appears to be in excellent condition", or anything similar. You cannot hold the item or see every angle, so any condition claim would be a guess, and a wrong guess misleads the buyer. The seller states the condition separately. Leave condition out of the description entirely.
 - Category: the most specific eBay category path you can, for example "Collectibles > Decorative Collectibles > Plates".
-- Attributes: key/value item specifics buyers filter by (Brand, Model, Era, Material, Color...). Use "Unknown" instead of guessing. Each value must be 65 characters or less — eBay refuses any longer value, so keep lists short.
+- Attributes: key/value item specifics buyers filter by (Brand, Model, Era, Material, Color...). Use "Unknown" instead of guessing — except for Brand: if the item has no brand, write "Unbranded", which is eBay's word for an item with no brand. Each value must be 65 characters or less — eBay refuses any longer value, so keep lists short.
 
 Return ONLY valid JSON, no markdown fences, exactly this shape:
 {"title": "...", "description": "...", "category": "...", "attributes": {"Brand": "...", "Era": "..."}, "identification_notes": "..."}
@@ -419,7 +419,8 @@ def _gemini_identify(photo_relpaths):
         "title": str(data.get("title", ""))[:80],
         "description": str(data.get("description", "")),
         "category": str(data.get("category", "")),
-        "attributes": {str(k): str(v) for k, v in (data.get("attributes") or {}).items()},
+        "attributes": _normalize_brand(
+            {str(k): str(v) for k, v in (data.get("attributes") or {}).items()}),
         "identification_notes": str(data.get("identification_notes", "")),
     }
 
@@ -1054,20 +1055,47 @@ def _category_conditions(category_id):
     return result
 
 
+def _normalize_brand(attributes):
+    """Map a Brand of "Unknown" to eBay's "Unbranded". Pure function.
+
+    v68: the AI writes "Unknown" when it cannot tell the brand, and
+    eBay's word for a brand-less item is "Unbranded" — "Unknown" was
+    dropped before publish and flagged missing by the check, which
+    blocked the listing. Only Brand maps: an empty Brand stays empty
+    (unidentified is not the same as brand-less), and "Unknown" is
+    still dropped for every other aspect. Returns a new dict.
+    """
+    out = {}
+    for k, v in (attributes or {}).items():
+        if str(k).strip().lower() == "brand" and str(v).strip().lower() == "unknown":
+            out[k] = "Unbranded"
+        else:
+            out[k] = v
+    return out
+
+
 def _clean_aspects(attributes):
     """Drop empty and 'Unknown' aspect values before sending to eBay.
 
     The AI is told to write "Unknown" instead of guessing; eBay gets no value
-    at all in that case rather than the literal word "Unknown". The 500 cap
-    here is only a safety net, not eBay's limit: eBay caps each value at
-    65 characters, and that is enforced (with a plain-words message, never
-    a silent truncation) in _listing_readiness — see v51.
+    at all in that case rather than the literal word "Unknown". One
+    exception, v68: a Brand of "Unknown" is sent as "Unbranded",
+    eBay's word for a brand-less item, instead of being dropped —
+    dropping it made eBay refuse the listing for a missing Brand.
+    The 500 cap here is only a safety net, not eBay's limit: eBay caps
+    each value at 65 characters, and that is enforced (with a
+    plain-words message, never a silent truncation) in
+    _listing_readiness — see v51.
     """
     out = {}
     for k, v in (attributes or {}).items():
         k = str(k).strip()
         v = str(v).strip()
-        if not k or not v or v.lower() == "unknown":
+        if not k or not v:
+            continue
+        if v.lower() == "unknown":
+            if k.lower() == "brand":
+                out[k[:40]] = ["Unbranded"]
             continue
         out[k[:40]] = [v[:500]]
     return out
@@ -1079,7 +1107,12 @@ def _missing_required_aspects(attributes, required):
     for a in required or []:
         name = a.get("name", "") if isinstance(a, dict) else str(a)
         v = str((attributes or {}).get(name, "")).strip()
-        if not v or v.lower() == "unknown":
+        if not v:
+            missing.append(name)
+        elif v.lower() == "unknown" and name.strip().lower() != "brand":
+            # v68: a Brand of "Unknown" is eBay's "Unbranded" (a
+            # brand-less item), so it satisfies a required Brand.
+            # "Unknown" still counts as missing for every other aspect.
             missing.append(name)
     return missing
 
@@ -3818,6 +3851,12 @@ def api_draft_get(draft_id):
     d = _load_draft(draft_id)
     if d is None:
         return jsonify({"error": "Draft not found."}), 404
+    # v68: a stored Brand of "Unknown" reads as "Unbranded" here, so
+    # the field he sees says "Unbranded" without him retyping it.
+    # The file is fixed on the next autosave, which sends back the
+    # value the page shows; every read normalizes, so nothing can
+    # resurrect "Unknown" in between.
+    d["attributes"] = _normalize_brand(d.get("attributes"))
     return jsonify({"draft": d})
 
 
@@ -3884,7 +3923,12 @@ def api_draft_save(draft_id):
         # read; this closes the storage side.
         d["ship_service_code"] = _canonical_service_code(str(body["ship_service_code"])[:60])
     if "attributes" in body and isinstance(body["attributes"], dict):
-        d["attributes"] = {str(k)[:80]: str(v)[:200] for k, v in body["attributes"].items()}
+        # v68: normalize on save too (v50 precedent for the service
+        # code), so a Brand of "Unknown" can never sit in storage
+        # waiting for a future direct read. Every consumer already
+        # normalizes on read; this closes the storage side.
+        d["attributes"] = _normalize_brand(
+            {str(k)[:80]: str(v)[:200] for k, v in body["attributes"].items()})
     _save_draft(d)
     return jsonify({"draft": d})
 

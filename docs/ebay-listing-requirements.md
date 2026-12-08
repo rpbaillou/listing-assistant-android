@@ -1917,3 +1917,60 @@ remembers the open draft.
   code commit (check 21 guards it). Release order is the v59 order
   (tag first, wait for CI to publish the asset, only then commit
   version.json).
+
+## v68: a brand the AI cannot tell is "Unbranded", not "Unknown"
+- The report (Dec 7, v1.66, screenshot): "The app chose unknown
+  instead of unbranded which is eBay unknown brand name." The
+  listing was blocked with "eBay requires Brand for this category.
+  Fill them in under 'Details eBay requires' above, then try
+  again."
+- Cause: the AI prompt told Gemini to write "Unknown" instead of
+  guessing for attributes, so an item with no identifiable brand
+  got Brand "Unknown". Then _clean_aspects dropped that value
+  before publish, and _missing_required_aspects counted it as
+  missing, so the pre-publish check flagged Brand and the listing
+  could never go out. eBay's word for a brand-less item is
+  "Unbranded".
+- Fix, Brand-only: a new pure helper _normalize_brand maps a Brand
+  of "Unknown" (any case, whitespace trimmed) to "Unbranded".
+  _clean_aspects sends Brand "Unknown" as "Unbranded" instead of
+  dropping it; _missing_required_aspects counts a Brand of
+  "Unknown" or "Unbranded" as filled; the AI prompt now says for
+  Brand, if the item has no brand, write "Unbranded", while other
+  attributes keep "Unknown" instead of guessing; _gemini_identify
+  normalizes its returned attributes, so a new draft and a v67
+  reanalyze both store "Unbranded" for a brand-less item.
+- A draft that already stores Brand "Unknown" (like the one in his
+  screenshot) works without him retyping anything: draft GET
+  returns the attributes normalized, so the Brand field he sees in
+  'Details eBay requires' reads "Unbranded" (it is filled from the
+  draft record through draftAttrValue), and draft PUT normalizes on
+  save too (v50 precedent for the service code), so "Unknown" can
+  never sit in storage again. Every consumer already normalizes on
+  read; the save closes the storage side.
+- Deliberately NOT mapped: an empty Brand stays empty (unidentified
+  is not the same as brand-less — claiming "Unbranded" could
+  misrepresent a branded item), and "Unknown" is still dropped for
+  every other aspect (Model, Era, Material, Color, MPN), since
+  there is no "Unbranded" for those.
+- Tests: tests/test_brand_unbranded.py (19 checks: clean maps Brand
+  "Unknown" in all cases and still drops it for other aspects and
+  for an empty Brand; the required check counts Brand "Unknown" /
+  "Unbranded" as filled and still flags other "Unknown" aspects;
+  _normalize_brand maps only Brand and returns a new dict; identify
+  returns "Unbranded" for an unknown brand and keeps a real brand;
+  draft GET shows "Unbranded" and draft PUT stores it; the
+  screenshot case end to end — a stored Brand of "Unknown" with
+  Brand required lists, and the inventory payload carries Brand
+  "Unbranded", while an "Unknown" Color the category also requires
+  still blocks and the error names Color, not Brand),
+  tests/test_aspects.py (the two tests that encoded the old
+  behavior updated: clean now keeps Brand as "Unbranded", the
+  required check now passes Brand "Unknown"), fit_check.py check
+  35 (prompt wording, normalizer scope, empty Brand unmapped,
+  publish mapping, required-check carve-out, identify output,
+  draft read, draft save).
+- Release note: build.gradle.kts must be bumped to 68/1.67 in the
+  code commit (check 21 guards it). Release order is the v59 order
+  (tag first, wait for CI to publish the asset, only then commit
+  version.json).

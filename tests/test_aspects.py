@@ -25,9 +25,13 @@ def tearDownModule():
 
 class CleanAspectsTest(unittest.TestCase):
     def test_drops_unknown_case_insensitive(self):
+        # v68: Brand "Unknown" is eBay's "Unbranded" now, not a drop —
+        # dropping it made eBay refuse the listing for a missing
+        # Brand. Every other aspect still drops "Unknown".
         out = m._clean_aspects({"Brand": "Unknown", "MPN": "UNKNOWN",
                                 "Color": "unknown ", "Type": "Figurine"})
-        self.assertEqual(out, {"Type": ["Figurine"]})
+        self.assertEqual(out, {"Brand": ["Unbranded"],
+                               "Type": ["Figurine"]})
 
     def test_drops_empty_values_and_keys(self):
         out = m._clean_aspects({"Brand": "", "": "x", "  ": "y",
@@ -52,10 +56,13 @@ class MissingRequiredAspectsTest(unittest.TestCase):
         self.assertEqual(m._missing_required_aspects(attrs, req), [])
 
     def test_missing_and_unknown_reported(self):
-        attrs = {"Brand": "Unknown", "Color": "Red"}
-        req = [{"name": "Brand"}, {"name": "MPN"}]
+        # v68: a Brand of "Unknown" is eBay's "Unbranded", so it
+        # satisfies a required Brand. "Unknown" still counts as
+        # missing for every other aspect.
+        attrs = {"Brand": "Unknown", "Color": "Unknown"}
+        req = [{"name": "Brand"}, {"name": "MPN"}, {"name": "Color"}]
         self.assertEqual(m._missing_required_aspects(attrs, req),
-                         ["Brand", "MPN"])
+                         ["MPN", "Color"])
 
     def test_empty_required_list(self):
         self.assertEqual(m._missing_required_aspects({"a": "b"}, []), [])

@@ -1357,6 +1357,53 @@ def main():
               "function esc(")[0],
           "reanalyzeDraft must hide the prompt after loadDraftIntoForm")
 
+    # 35. v68 Brand "Unknown" is eBay's "Unbranded": the AI wrote
+    # Brand "Unknown" when it could not tell the brand, and the app
+    # then dropped that value before publish and flagged Brand as
+    # missing in the check, so the listing was blocked with "eBay
+    # requires Brand for this category". eBay's word for a brand-less
+    # item is "Unbranded". The mapping is Brand-only: an empty Brand
+    # stays empty (unidentified is not brand-less), and "Unknown" is
+    # still dropped for every other aspect. A stored "Unknown" reads
+    # as "Unbranded" (draft GET) and saves that way (draft PUT), so
+    # the draft in his screenshot works without him retyping anything.
+    check("AI prompt says Unbranded for a brand-less item",
+          'write "Unbranded", which is eBay\'s word for an item with no brand' in py and
+          'Use "Unknown" instead of guessing' in py,
+          "prompt must name Unbranded for Brand and keep Unknown for the rest")
+    check("brand normalizer maps only a Brand of Unknown",
+          "def _normalize_brand(" in py and
+          'str(k).strip().lower() == "brand"' in py and
+          'str(v).strip().lower() == "unknown"' in py and
+          'out[k] = "Unbranded"' in py,
+          "_normalize_brand must map Brand Unknown and nothing else")
+    check("empty Brand is not mapped to Unbranded",
+          'str(v).strip().lower() == "unknown"' in py.split(
+              "def _normalize_brand(")[1].split("def _clean_aspects(")[0],
+          "helper must map only the literal Unknown, never an empty value")
+    clean = py.split("def _clean_aspects(")[1].split(
+        "def _missing_required_aspects(")[0]
+    check("publish sends Brand Unknown as Unbranded, drops other Unknowns",
+          'out[k[:40]] = ["Unbranded"]' in clean and
+          'if k.lower() == "brand":' in clean,
+          "clean must map Brand, not drop it")
+    missing = py.split("def _missing_required_aspects(")[1].split(
+        "def _parse_money(")[0]
+    check("required check treats Brand Unknown as filled",
+          'name.strip().lower() != "brand"' in missing,
+          "missing check must carve Brand out of the Unknown rule")
+    check("identify output normalizes the Brand",
+          '"attributes": _normalize_brand(' in py,
+          "_gemini_identify must return Unbranded for a brand-less item")
+    check("draft read shows Unbranded for a stored Unknown Brand",
+          'd["attributes"] = _normalize_brand(d.get("attributes"))' in py.split(
+              "def api_draft_get(")[1].split("def api_draft_save(")[0],
+          "draft GET must normalize the attributes it returns")
+    check("draft save stores Unbranded for a Brand of Unknown",
+          'd["attributes"] = _normalize_brand(' in py.split(
+              "def api_draft_save(")[1].split("def api_draft_delete(")[0],
+          "draft PUT must normalize the attributes it stores")
+
     print()
     return 1 if FAILURES else 0
 
