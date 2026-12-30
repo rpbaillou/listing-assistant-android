@@ -783,7 +783,7 @@ def main():
           'id="btn-update-listing" class="primary big hidden"' in html and
           'id="btn-publish" class="primary big"' in html)
     check("confirm card names the combined scope",
-          "Only the photos and quantity change. Title, price, and shipping stay as they are." in html)
+          "Only the photos, quantity, price, and title change. Shipping stays as it is." in html)
     check("status card shows Update only for listed drafts",
           'btn-update-listing").classList.remove("hidden")' in js and
           js.count('btn-update-listing").classList.add("hidden")') >= 3)
@@ -1126,7 +1126,7 @@ def main():
           'd.pop("ebay_offer_quantity", None)' in py,
           "snapshot record + discard + clear")
     check("live quantity update follows the v57 revise pattern",
-          '"/revise?quantity="' in js and
+          'new URLSearchParams({ quantity: qty, price, title })' in js and
           '"Quantity changes from %d to %d."' in py and
           'def _revise_quantity_plan(' in py and
           'def _offer_put_body(' in py and
@@ -1162,38 +1162,48 @@ def main():
     check("combined revise endpoints exist (preview GET + execute POST)",
           '@app.route("/api/drafts/<draft_id>/revise", methods=["GET"])' in py and
           '@app.route("/api/drafts/<draft_id>/revise", methods=["POST"])' in py)
-    check("combined preview plans both parts into one change list",
+    check("combined preview plans every part into one change list",
           'def api_revise_preview' in py and
           'photos["changes"] = plan["changes"]' in py and
           'quantity["changes"] = qplan["changes"]' in py and
-          'changes = list(photos["changes"]) + list(quantity["changes"])' in py,
+          'price["changes"] = pplan["changes"]' in py and
+          'title["changes"] = tplan["changes"]' in py,
           "per-part plans + merged changes")
-    check("combined preview does not let a failed part block the other",
-          'Photos could not be checked: ' in py and
-          'Quantity could not be checked: ' in py and
-          'Only the quantity will change.' in py and
-          'Only the photos will change.' in py,
+    check("combined preview does not let a failed part block the others",
+          '"%s could not be checked: %s"' in py and
+          '" Only the %s will change."' in py,
           "per-part error notes")
-    check("combined execute runs photos first, then quantity",
+    check("combined execute runs photos, title, quantity, then price",
           "def api_revise_execute" in py and
           py.split("def api_revise_execute")[1].split(
               "\ndef ")[0].index("_apply_photo_revise") <
           py.split("def api_revise_execute")[1].split(
-              "\ndef ")[0].index("_apply_quantity_revise"),
-          "photos before quantity")
+              "\ndef ")[0].index("_apply_title_revise") <
+          py.split("def api_revise_execute")[1].split(
+              "\ndef ")[0].index("_apply_quantity_revise") <
+          py.split("def api_revise_execute")[1].split(
+              "\ndef ")[0].index("_apply_price_revise"),
+          "each part re-reads live state before writing")
     check("combined execute requires confirmed:true before any eBay call",
           'Confirm the update first.' in py)
     check("combined execute reports each part plainly, never claims a failure",
-          '"photos": photos, "quantity": quantity' in py and
+          '"photos": photos, "quantity": quantity, "price": price' in py and
+          '"title_part": title' in py and
           'the photos did not change: " + photos["error"]' in py and
           'the quantity did not change: " + quantity["error"]' in py and
+          'the price did not change: " + price["error"]' in py and
+          'the title did not change: " + title["error"]' in py and
           'Nothing changed: ' in py,
           "per-part results + combined message")
     check("the single-part endpoints still exist underneath",
           '@app.route("/api/drafts/<draft_id>/revise-photos", methods=["POST"])' in py and
           '@app.route("/api/drafts/<draft_id>/revise-quantity", methods=["POST"])' in py and
+          '@app.route("/api/drafts/<draft_id>/revise-price", methods=["POST"])' in py and
+          '@app.route("/api/drafts/<draft_id>/revise-title", methods=["POST"])' in py and
           'def _apply_photo_revise(' in py and
-          'def _apply_quantity_revise(' in py,
+          'def _apply_quantity_revise(' in py and
+          'def _apply_price_revise(' in py and
+          'def _apply_title_revise(' in py,
           "wrappers + shared apply helpers")
 
     # 32. v65 condition note in the description: the Condition details
@@ -1489,6 +1499,89 @@ def main():
     check("25005 still directs to Suggest when eBay returns it",
           '"eBay did not accept that category. Tap Suggest next to the category "' in py,
           "the 25005 message must survive the discard change")
+
+
+    # 37. v70 the last stale-offer gaps, plus live price/title. A
+    # saved offer is a snapshot; price, description, payment
+    # policy, return policy, and Best Offer terms had no discard
+    # rule, so changing any of them after a failed publish could
+    # list with the old value. And a listed draft could update
+    # photos and quantity live, but not price or title.
+    check("canonical money and description hash helpers exist",
+          "def _canonical_money_value(" in py and
+          "def _offer_description_hash(" in py and
+          "hashlib.sha256" in py,
+          "price compares canonically, description by hash")
+    check("Best Offer canonical form keeps off distinct from unrecorded",
+          "def _canonical_best_offer_terms(" in py and
+          '"ebay_offer_best_offer_terms" in d' in py,
+          "off is a recorded None, old drafts have no key")
+    for key in ("ebay_offer_price", "ebay_offer_description_hash",
+                "ebay_offer_payment_id", "ebay_offer_return_id",
+                "ebay_offer_best_offer_terms"):
+        check("snapshot recorded and cleared: %s" % key,
+              ('d["%s"]' % key) in py and
+              ('d.pop("%s", None)' % key) in py,
+              "creation/25002 record plus discard clear")
+    check("each changed field discards the saved offer",
+          "recorded_price != current_price" in py and
+          "recorded_description_hash != current_description_hash" in py and
+          "recorded_payment != payment_id" in py and
+          "recorded_return != return_id" in py and
+          "recorded_terms != current_terms" in py,
+          "five comparisons at publish")
+    check("25002 reuse records price, description, policies, terms",
+          '_price_value = _canonical_money_value(' in py and
+          'offers[0]["listingDescription"]' in py and
+          '_pay = str(_lp.get("paymentPolicyId")' in py and
+          '_ret = str(_lp.get("returnPolicyId")' in py and
+          '_lp.get("bestOfferTerms")' in py,
+          "returned offer fields recorded, absent left untouched")
+    check("live price plan names the from and to prices",
+          "def _revise_price_plan(" in py and
+          '"Price changes from $%s to $%s."' in py,
+          "confirm card names both prices")
+    check("live price update swaps only the price and proves it",
+          "def _apply_price_revise(" in py and
+          '_offer_put_body(plan["offer"], price=requested)' in py and
+          "after_price != requested" in py and
+          'd["ebay_offer_price"] = requested' in py,
+          "full offer body, read back, record updated")
+    check("live title plan names both titles",
+          "def _revise_title_plan(" in py and
+          'Title changes from "%s" to "%s".' in py,
+          "confirm card names both titles")
+    check("live title update swaps only product.title and proves it",
+          "def _apply_title_revise(" in py and
+          'product["title"] = requested' in py and
+          "after_title != requested" in py,
+          "whole item preserved, read back")
+    check("title stays capped at 80 characters",
+          'id="f-title" type="text" maxlength="80"' in html and
+          "def _revise_title_request(" in py and
+          "len(title) > 80" in py,
+          "field cap plus server validation")
+    check("price and title use the existing listing-page fields",
+          'id="f-price"' in html and 'id="f-title"' in html and
+          '$("f-price").value.trim()' in js and
+          '$("f-title").value.trim()' in js,
+          "no new panel, existing controls")
+    check("one update button stays one button",
+          html.count('id="btn-update-listing"') == 1 and
+          html.count('id="revise-confirm"') == 1,
+          "one button, one confirm card")
+    check("confirm sends quantity, price, and title together",
+          "body: JSON.stringify({ confirmed: true, quantity: qty, price, title })" in js,
+          "one confirm runs every part")
+    check("confirm buttons stack instead of clipping at 240px",
+          rules.get("#revise-confirm .btnrow > *", {}).get("flex") == "1 1 8rem",
+          "confirm row children need a wrapping flex basis")
+    check("result lines name price and title outcomes",
+          '"The live listing now has a price of $"' in js and
+          '"The live listing now has the new title."' in js and
+          '"The price did not change: "' in js and
+          '"The title did not change: "' in js,
+          "partial failure stays honest per part")
 
     print()
     return 1 if FAILURES else 0

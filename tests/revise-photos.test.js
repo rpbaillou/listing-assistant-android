@@ -180,8 +180,8 @@ const UNLISTED = { id: "d2", title: "Working draft", listed: false,
   updated: "2026-11-08T09:00:00", thumb: "d2/1.jpg" };
 const DRAFT = { id: "d1", title: "Listed doll", photos: ["d1/1.jpg", "d1/2.jpg"],
   ebay_listing_id: "123", ebay_listing_url: "https://www.ebay.com/itm/123" };
-/* v64: one preview plans both parts. The card lists the photo change
-   and the quantity change together. */
+/* v64/v70: one preview plans every part. The card lists the photo,
+   quantity, price, and title changes together. */
 const PLAN = { listing_id: "123",
   listing_url: "https://www.ebay.com/itm/123", title: "Listed doll",
   photos: { changes: ["Photo 2 was edited and will be uploaded."],
@@ -189,9 +189,17 @@ const PLAN = { listing_id: "123",
   quantity: { changes: ["Quantity changes from 1 to 3."],
     unchanged: false, live_quantity: 1, requested_quantity: 3,
     error: null },
+  price: { changes: ["Price changes from $10.00 to $12.50."],
+    unchanged: false, live_price: "10.00", requested_price: "12.50",
+    error: null },
+  title_part: { changes: ['Title changes from "Listed doll" to "New doll title".'],
+    unchanged: false, live_title: "Listed doll",
+    requested_title: "New doll title", error: null },
   unchanged: false,
   changes: ["Photo 2 was edited and will be uploaded.",
-    "Quantity changes from 1 to 3."] };
+    "Quantity changes from 1 to 3.",
+    "Price changes from $10.00 to $12.50.",
+    'Title changes from "Listed doll" to "New doll title".'] };
 const RESULT = { ok: true, listing_id: "123",
   listing_url: "https://www.ebay.com/itm/123",
   photos: { ok: true, unchanged: false,
@@ -199,8 +207,13 @@ const RESULT = { ok: true, listing_id: "123",
     uploaded: 1, removed: 0 },
   quantity: { ok: true, unchanged: false, live_quantity: 3,
     message: "The live listing now has a quantity of 3." },
+  price: { ok: true, unchanged: false, live_price: "12.50",
+    message: "The live listing now has a price of $12.50." },
+  title_part: { ok: true, unchanged: false, live_title: "New doll title",
+    message: "The live listing now has the new title." },
   message: "The live listing now shows the new photos. The live " +
-    "listing now has a quantity of 3." };
+    "listing now has a quantity of 3. The live listing now has a " +
+    "price of $12.50. The live listing now has the new title." };
 
 async function openDrafts(c, drafts) {
   c.$("btn-drafts").click();
@@ -265,26 +278,30 @@ async function main() {
     c.dispose();
   }
 
-  console.log("== Update shows the one confirm card with both parts; Cancel sends nothing ==");
+  console.log("== Update shows the one confirm card with every part; Cancel sends nothing ==");
   {
     const c = newContext(SRC);
     c.ctx("draft = " + JSON.stringify(DRAFT) + ";");
     c.$("f-quantity").value = "3";
+    c.$("f-price").value = "12.50";
+    c.$("f-title").value = "New doll title";
     c.$("btn-update-listing").click();
     await c.tick(); await c.tick();
     // The handler saves the draft first (PUT), then asks for the preview.
     c.resolveFetch("/api/drafts/d1", { draft: DRAFT });
     await c.tick(); await c.tick();
-    check("preview is a GET on the combined revise endpoint with the quantity",
-      c.fetchCalls.some((f) => String(f.url) === "/api/drafts/d1/revise?quantity=3" &&
+    check("preview is a GET on the combined revise endpoint with quantity, price, and title",
+      c.fetchCalls.some((f) => String(f.url) === "/api/drafts/d1/revise?quantity=3&price=12.50&title=New+doll+title" &&
         (f.opts.method || "GET") === "GET"));
     c.resolveFetch("/api/drafts/d1/revise", PLAN);
     await c.tick(); await c.tick();
-    check("confirm card opens with both changes listed",
+    check("confirm card opens with every change listed",
       !c.$("revise-confirm").classList.contains("hidden") &&
-      c.$("revise-changes").children.length === 2 &&
+      c.$("revise-changes").children.length === 4 &&
       c.$("revise-changes").children[0].textContent.includes("Photo 2 was edited") &&
-      c.$("revise-changes").children[1].textContent.includes("Quantity changes from 1 to 3."));
+      c.$("revise-changes").children[1].textContent.includes("Quantity changes from 1 to 3.") &&
+      c.$("revise-changes").children[2].textContent.includes("Price changes from $10.00 to $12.50.") &&
+      c.$("revise-changes").children[3].textContent.includes("Title changes from"));
     c.$("btn-revise-cancel").click();
     check("Cancel hides the card",
       c.$("revise-confirm").classList.contains("hidden"));
@@ -294,11 +311,13 @@ async function main() {
     c.dispose();
   }
 
-  console.log("== Confirm posts confirmed:true with the quantity and shows both results ==");
+  console.log("== Confirm posts confirmed:true with quantity, price, and title and shows every result ==");
   {
     const c = newContext(SRC);
     c.ctx("draft = " + JSON.stringify(DRAFT) + ";");
     c.$("f-quantity").value = "3";
+    c.$("f-price").value = "12.50";
+    c.$("f-title").value = "New doll title";
     c.$("btn-update-listing").click();
     await c.tick(); await c.tick();
     c.resolveFetch("/api/drafts/d1", { draft: DRAFT });
@@ -310,16 +329,20 @@ async function main() {
     const post = c.fetchCalls.find((f) => (f.opts.method || "") === "POST");
     check("confirm posts to the combined revise endpoint",
       post && String(post.url) === "/api/drafts/d1/revise");
-    check("confirm sends the agreement and the quantity, never a plan",
+    check("confirm sends the agreement, quantity, price, and title, never a plan",
       post && JSON.parse(post.opts.body).confirmed === true &&
       JSON.parse(post.opts.body).quantity === 3 &&
-      Object.keys(JSON.parse(post.opts.body)).length === 2);
+      JSON.parse(post.opts.body).price === "12.50" &&
+      JSON.parse(post.opts.body).title === "New doll title" &&
+      Object.keys(JSON.parse(post.opts.body)).length === 4);
     c.resolveFetch("/api/drafts/d1/revise", RESULT);
     await c.tick(); await c.tick();
-    check("success note names both parts with the listing link",
+    check("success note names every part with the listing link",
       !c.$("revise-ok").classList.contains("hidden") &&
       c.$("revise-ok").innerHTML.includes("now shows the new photos") &&
       c.$("revise-ok").innerHTML.includes("quantity of 3") &&
+      c.$("revise-ok").innerHTML.includes("price of $12.50") &&
+      c.$("revise-ok").innerHTML.includes("now has the new title") &&
       c.$("revise-ok").innerHTML.includes("https://www.ebay.com/itm/123"));
     check("no error note on a full success",
       c.$("revise-error").classList.contains("hidden"));
@@ -335,6 +358,8 @@ async function main() {
     const c = newContext(SRC);
     c.ctx("draft = " + JSON.stringify(DRAFT) + ";");
     c.$("f-quantity").value = "3";
+    c.$("f-price").value = "12.50";
+    c.$("f-title").value = "New doll title";
     c.$("btn-update-listing").click();
     await c.tick(); await c.tick();
     c.resolveFetch("/api/drafts/d1", { draft: DRAFT });
@@ -363,6 +388,8 @@ async function main() {
     const c = newContext(SRC);
     c.ctx("draft = " + JSON.stringify(DRAFT) + ";");
     c.$("f-quantity").value = "3";
+    c.$("f-price").value = "12.50";
+    c.$("f-title").value = "New doll title";
     c.$("btn-update-listing").click();
     await c.tick(); await c.tick();
     c.resolveFetch("/api/drafts/d1", { draft: DRAFT });
@@ -383,6 +410,8 @@ async function main() {
     const c = newContext(SRC);
     c.ctx("draft = " + JSON.stringify(DRAFT) + ";");
     c.$("f-quantity").value = "3";
+    c.$("f-price").value = "12.50";
+    c.$("f-title").value = "New doll title";
     c.$("btn-update-listing").click();
     await c.tick(); await c.tick();
     c.resolveFetch("/api/drafts/d1", { draft: DRAFT });
@@ -399,6 +428,11 @@ async function main() {
           uploaded: 1, removed: 0 },
         quantity: { ok: false,
           error: "eBay said (error 21919302): The listing cannot be revised because it has bids." },
+        price: { ok: true, unchanged: false, live_price: "12.50",
+          message: "The live listing now has a price of $12.50." },
+        title_part: { ok: true, unchanged: false,
+          live_title: "New doll title",
+          message: "The live listing now has the new title." },
         message: "The live listing now shows the new photos. But the quantity did not change: eBay said (error 21919302): The listing cannot be revised because it has bids." });
     await c.tick(); await c.tick();
     check("success note still names the photos that went through",
@@ -420,6 +454,8 @@ async function main() {
     const c = newContext(SRC);
     c.ctx("draft = " + JSON.stringify(DRAFT) + ";");
     c.$("f-quantity").value = "0";
+    c.$("f-price").value = "12.50";
+    c.$("f-title").value = "New doll title";
     c.$("btn-update-listing").click();
     await c.tick(); await c.tick();
     c.resolveFetch("/api/drafts/d1", { draft: DRAFT });
@@ -430,6 +466,31 @@ async function main() {
     check("bad quantity never asks eBay for a preview",
       !c.fetchCalls.some((f) => String(f.url).includes("/revise")));
     check("no unhandled rejection", c.unhandled.length === 0);
+    c.dispose();
+  }
+
+  console.log("== bad price or title shows a plain message and sends nothing ==");
+  for (const [name, price, title, message] of [
+    ["bad price", "0", "New doll title", "price above $0"],
+    ["blank title", "12.50", "   ", "Enter a title"],
+    ["long title", "12.50", "x".repeat(81), "over 80 characters"],
+  ]) {
+    const c = newContext(SRC);
+    c.ctx("draft = " + JSON.stringify(DRAFT) + ";");
+    c.$("f-quantity").value = "3";
+    c.$("f-price").value = price;
+    c.$("f-title").value = title;
+    c.$("btn-update-listing").click();
+    await c.tick(); await c.tick();
+    c.resolveFetch("/api/drafts/d1", { draft: DRAFT });
+    await c.tick(); await c.tick();
+    check(name + " shows the plain message",
+      !c.$("revise-error").classList.contains("hidden") &&
+      c.$("revise-error").textContent.includes(message));
+    check(name + " never asks eBay for a preview",
+      !c.fetchCalls.some((f) => String(f.url).includes("/revise")));
+    check(name + " has no unhandled rejection",
+      c.unhandled.length === 0);
     c.dispose();
   }
 

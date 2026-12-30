@@ -71,7 +71,8 @@ class ReviseCombinedTestCase(unittest.TestCase):
 
     def _listed_draft(self, photos, urls, quantity="1", offer_qty=1,
                       **extra):
-        d = {"id": "d1", "title": "Test item", "photos": list(photos),
+        d = {"id": "d1", "title": "Test item", "price": "10.00",
+             "photos": list(photos),
              "ebay_listing_id": "123", "ebay_offer_id": "off1",
              "ebay_listing_url": "https://www.ebay.com/itm/123",
              "ebay_sku": "lad1", "quantity": quantity,
@@ -251,7 +252,9 @@ class ReviseCombinedTestCase(unittest.TestCase):
         self.assertEqual(body["changes"],
                          ["No photo changes. The live listing already shows "
                           "these photos.",
-                          "Quantity changes from 1 to 3."])
+                          "Quantity changes from 1 to 3.",
+                          "The live listing already has a price of $10.00.",
+                          "The live listing already has this title."])
 
     def test_preview_nothing_changed(self):
         d = self._three_photos(quantity="3", offer_qty=3)
@@ -263,7 +266,9 @@ class ReviseCombinedTestCase(unittest.TestCase):
         self.assertEqual(body["changes"],
                          ["No photo changes. The live listing already shows "
                           "these photos.",
-                          "The live listing already has a quantity of 3."])
+                          "The live listing already has a quantity of 3.",
+                          "The live listing already has a price of $10.00.",
+                          "The live listing already has this title."])
 
     def test_preview_missing_photo_does_not_block_quantity(self):
         d = self._three_photos()
@@ -282,7 +287,8 @@ class ReviseCombinedTestCase(unittest.TestCase):
                             for c in body["changes"]))
 
     def test_preview_no_photos_at_all_does_not_block_quantity(self):
-        m._save_draft({"id": "d1", "title": "T", "photos": [],
+        m._save_draft({"id": "d1", "title": "Test item",
+                       "price": "10.00", "photos": [],
                        "ebay_listing_id": "123", "ebay_offer_id": "off1",
                        "ebay_sku": "lad1", "quantity": "1",
                        "ebay_offer_quantity": 1})

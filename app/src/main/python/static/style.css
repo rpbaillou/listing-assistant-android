@@ -73,6 +73,9 @@ button:disabled { opacity: 0.45; cursor: default; }
 .btnrow.wrap { flex-wrap: wrap; }
 .btnrow .primary { flex: 1; }
 .btnrow > * { min-width: 0; }
+/* v70: the live-update confirm buttons stack on a very narrow
+   screen instead of squeezing until their words clip. */
+#revise-confirm .btnrow > * { flex: 1 1 8rem; }
 
 #photo-input { display: none; }
 #draft-photo-input { display: none; }

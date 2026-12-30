@@ -174,18 +174,26 @@ function check(name, cond, extra) {
 const DRAFT = { id: "d1", title: "Listed doll", photos: ["d1/1.jpg"],
   ebay_listing_id: "123", ebay_listing_url: "https://www.ebay.com/itm/123",
   ebay_offer_id: "off1", quantity: "1" };
-/* v64: the preview plans both parts. The photos are unchanged in
-   this file's scenario, so the card lists the no-photo-changes line
-   plus the quantity change. */
+/* v64/v70: the preview plans every part. The photos are unchanged
+   in this file's scenario, so the card lists the no-photo-changes
+   line plus the quantity, price, and title changes. */
 const PLAN = { listing_id: "123",
   listing_url: "https://www.ebay.com/itm/123", title: "Listed doll",
   photos: { changes: ["No photo changes. The live listing already shows these photos."],
     unchanged: true, error: null },
   quantity: { changes: ["Quantity changes from 1 to 3."],
     unchanged: false, live_quantity: 1, requested_quantity: 3, error: null },
+  price: { changes: ["Price changes from $10.00 to $12.50."],
+    unchanged: false, live_price: "10.00", requested_price: "12.50",
+    error: null },
+  title_part: { changes: ['Title changes from "Listed doll" to "New doll title".'],
+    unchanged: false, live_title: "Listed doll",
+    requested_title: "New doll title", error: null },
   unchanged: false,
   changes: ["No photo changes. The live listing already shows these photos.",
-    "Quantity changes from 1 to 3."] };
+    "Quantity changes from 1 to 3.",
+    "Price changes from $10.00 to $12.50.",
+    'Title changes from "Listed doll" to "New doll title".'] };
 
 async function main() {
   console.log("== parseQuantity: whole numbers of 1 or more only ==");
@@ -224,6 +232,8 @@ async function main() {
   {
     const c = newContext(SRC);
     c.$("f-quantity").value = "3";
+    c.$("f-price").value = "12.50";
+    c.$("f-title").value = "New doll title";
     check("collectForm returns the typed quantity",
       c.ctx("collectForm().quantity") === "3");
     c.$("f-quantity").value = "";
@@ -263,20 +273,24 @@ async function main() {
     const c = newContext(SRC);
     c.ctx("draft = " + JSON.stringify(DRAFT) + ";");
     c.$("f-quantity").value = "3";
+    c.$("f-price").value = "12.50";
+    c.$("f-title").value = "New doll title";
     c.$("btn-update-listing").click();
     await c.tick(); await c.tick();
     // The handler saves the draft first (PUT), then asks for the preview.
     c.resolveFetch("/api/drafts/d1", { draft: DRAFT });
     await c.tick(); await c.tick();
-    check("preview is a GET on the combined revise endpoint with the quantity",
-      c.fetchCalls.some((f) => String(f.url) === "/api/drafts/d1/revise?quantity=3" &&
+    check("preview is a GET on the combined revise endpoint with quantity, price, and title",
+      c.fetchCalls.some((f) => String(f.url) === "/api/drafts/d1/revise?quantity=3&price=12.50&title=New+doll+title" &&
         (f.opts.method || "GET") === "GET"));
     c.resolveFetch("/api/drafts/d1/revise", PLAN);
     await c.tick(); await c.tick();
     check("confirm card opens with the change list",
       !c.$("revise-confirm").classList.contains("hidden") &&
-      c.$("revise-changes").children.length === 2 &&
-      c.$("revise-changes").children[1].textContent.includes("Quantity changes from 1 to 3."));
+      c.$("revise-changes").children.length === 4 &&
+      c.$("revise-changes").children[1].textContent.includes("Quantity changes from 1 to 3.") &&
+      c.$("revise-changes").children[2].textContent.includes("Price changes from $10.00 to $12.50.") &&
+      c.$("revise-changes").children[3].textContent.includes("Title changes from"));
     c.$("btn-revise-cancel").click();
     check("Cancel hides the card",
       c.$("revise-confirm").classList.contains("hidden"));
@@ -286,11 +300,13 @@ async function main() {
     c.dispose();
   }
 
-  console.log("== Confirm posts confirmed:true with the quantity and shows the result ==");
+  console.log("== Confirm posts confirmed:true with quantity, price, and title and shows the result ==");
   {
     const c = newContext(SRC);
     c.ctx("draft = " + JSON.stringify(DRAFT) + ";");
     c.$("f-quantity").value = "3";
+    c.$("f-price").value = "12.50";
+    c.$("f-title").value = "New doll title";
     c.$("btn-update-listing").click();
     await c.tick(); await c.tick();
     c.resolveFetch("/api/drafts/d1", { draft: DRAFT });
@@ -302,10 +318,12 @@ async function main() {
     const post = c.fetchCalls.find((f) => (f.opts.method || "") === "POST");
     check("confirm posts to the combined revise endpoint",
       post && String(post.url) === "/api/drafts/d1/revise");
-    check("confirm sends the agreement and the quantity, never a plan",
+    check("confirm sends the agreement, quantity, price, and title, never a plan",
       post && JSON.parse(post.opts.body).confirmed === true &&
       JSON.parse(post.opts.body).quantity === 3 &&
-      Object.keys(JSON.parse(post.opts.body)).length === 2);
+      JSON.parse(post.opts.body).price === "12.50" &&
+      JSON.parse(post.opts.body).title === "New doll title" &&
+      Object.keys(JSON.parse(post.opts.body)).length === 4);
     c.resolveFetch("/api/drafts/d1/revise",
       { ok: true, listing_id: "123",
         listing_url: "https://www.ebay.com/itm/123",
@@ -313,6 +331,11 @@ async function main() {
           message: "The live listing already shows these photos." },
         quantity: { ok: true, unchanged: false, live_quantity: 3,
           message: "The live listing now has a quantity of 3." },
+        price: { ok: true, unchanged: false, live_price: "12.50",
+          message: "The live listing now has a price of $12.50." },
+        title_part: { ok: true, unchanged: false,
+          live_title: "New doll title",
+          message: "The live listing now has the new title." },
         message: "The live listing now has a quantity of 3." });
     await c.tick(); await c.tick();
     check("success note shows the new quantity with the listing link",
@@ -331,6 +354,8 @@ async function main() {
     const c = newContext(SRC);
     c.ctx("draft = " + JSON.stringify(DRAFT) + ";");
     c.$("f-quantity").value = "1";
+    c.$("f-price").value = "12.50";
+    c.$("f-title").value = "New doll title";
     c.$("btn-update-listing").click();
     await c.tick(); await c.tick();
     c.resolveFetch("/api/drafts/d1", { draft: DRAFT });
@@ -358,6 +383,8 @@ async function main() {
     const c = newContext(SRC);
     c.ctx("draft = " + JSON.stringify(DRAFT) + ";");
     c.$("f-quantity").value = "0";
+    c.$("f-price").value = "12.50";
+    c.$("f-title").value = "New doll title";
     c.$("btn-update-listing").click();
     await c.tick(); await c.tick();
     c.resolveFetch("/api/drafts/d1", { draft: DRAFT });
@@ -376,6 +403,8 @@ async function main() {
     const c = newContext(SRC);
     c.ctx("draft = " + JSON.stringify(DRAFT) + ";");
     c.$("f-quantity").value = "3";
+    c.$("f-price").value = "12.50";
+    c.$("f-title").value = "New doll title";
     c.$("btn-update-listing").click();
     await c.tick(); await c.tick();
     c.resolveFetch("/api/drafts/d1", { draft: DRAFT });

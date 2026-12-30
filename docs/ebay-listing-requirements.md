@@ -2092,3 +2092,105 @@ remembers the open draft.
   code commit (check 21 guards it). Release order is the v59 order
   (tag first, wait for CI to publish the asset, only then commit
   version.json).
+
+## v70: the last stale-offer gaps, plus live price and title update
+- The batch (read back Dec 7, approved Dec 30, "That's everything,
+  build it"): five stale-offer snapshot gaps found in the Dec 7
+  audit, plus live price and title update on a listed draft. One
+  build, one version bump, release notes naming each fix.
+- Cause: a saved offer is a snapshot of the data it was created
+  with; eBay publishes the saved offer state, not the app's
+  current data. Snapshot-discard rules existed for shipping
+  policy (v34), condition (v35), quantity (v63), and category
+  (v69), but not for price, description, payment policy, return
+  policy, or Best Offer terms. Changing any of those five after a
+  failed publish could list with the old value. Price was the
+  serious one: a retry could go live at the old price.
+- Fix, same pattern for all five: the value actually sent is
+  recorded at offer creation and on the 25002-reuse path (from
+  eBay's returned offer, where the field is present; absent
+  fields leave any recorded value untouched), compared at
+  publish, and the saved offer is discarded via _discard_offer
+  when it differs. _discard_offer clears every recorded key.
+  Drafts with nothing recorded skip the comparison and keep
+  reuse, exactly as the earlier rules treat their own missing
+  records. Batch publish shares _do_publish and behaves the
+  same.
+  - Price (ebay_offer_price): recorded and compared in the
+    canonical money form the payload sends ("%.2f"), so 10,
+    "10.0", and "10.00" are one value and a real change is
+    always caught.
+  - Description (ebay_offer_description_hash): a sha256 of the
+    listingDescription actually sent (desc_html or title; the
+    v57 photo-hash precedent), so editing the description, or
+    the condition details that ride in it as the v65 note,
+    discards the stale offer.
+  - Payment policy (ebay_offer_payment_id) and return policy
+    (ebay_offer_return_id): the ids actually sent, after the
+    .env fallback.
+  - Best Offer terms (ebay_offer_best_offer_terms): a canonical
+    form of the terms actually sent, including the off state.
+    Off is recorded as None with the key present, so it stays
+    distinct from an old draft that recorded nothing; toggling
+    Best Offer on or off, or changing auto-accept/decline,
+    discards the stale offer. A malformed record never equals a
+    valid current value, so it discards instead of reusing
+    blindly.
+- Fix, live price and title: the one Update live listing button
+  (v64) now covers photos, quantity, price, and title. The
+  listing page's existing price and title fields are the
+  controls; no new panel. One preview plans all four parts, one
+  confirm card names every change before anything is sent
+  (review before submit is absolute), and a part that fails does
+  not stop the others; the answer names each part's result.
+  Order is photos, title, quantity, price, and each part
+  re-reads live state before writing, so a whole-item or
+  whole-offer PUT can never overwrite an earlier part.
+  - Price: the offer PUT is built from the live offer read back,
+    with only pricingSummary.price swapped (updateOffer replaces
+    the whole offer; listingDescription is required for
+    published offers), then the offer is read back and the new
+    price proved before the draft record updates.
+  - Title: the inventory item is PUT back exactly as eBay
+    returned it, with only product.title swapped (aspects,
+    images, condition, conditionDescription, and package ride
+    along untouched), then read back and proved. Title stays
+    capped at 80 characters, in the field and on the server.
+  - Single-part endpoints remain thin wrappers over the same
+    apply helpers: revise-photos, revise-quantity, and the new
+    revise-price and revise-title. A listed draft with no
+    changes behaves as before: nothing to update, nothing sent.
+- Tests: tests/test_v70_snapshot_and_revise.py (26 checks: for
+  each of the five fields, a publish fails leaving a saved
+  offer, the field changes, and the retry discards it and lists
+  with the new value, proved end to end for price; no change
+  reuses the saved offer for every field; canonical forms do not
+  discard; old drafts without records keep reuse; creation
+  records all five, including Best Offer off as a present None;
+  the condition-note edit discards via the description hash;
+  25002 reuse records the reported fields and Best Offer off,
+  and absent fields leave records untouched; discard clears
+  every key; batch publish discards on a price change; the
+  combined preview names all four changes; the combined execute
+  updates all four and preserves aspects, description,
+  condition, package, policies, and listingDescription, with
+  the price PUT carrying the new quantity; nothing changed
+  sends nothing; a price failure is reported per part while the
+  other parts complete; price-only and title-only endpoints;
+  price/title validation; the price-only offer body preserves
+  quantity and drops read-only fields), the combined-revise
+  fixtures updated for the four-part card, node checks in
+  tests/revise-photos.test.js and tests/quantity.test.js
+  (preview and confirm carry quantity, price, and title; the
+  card lists four changes; success and partial notes name price
+  and title; a bad price or title sends nothing), and
+  fit_check.py section 37.
+- Release notes: "Changing the price, description, payment
+  policy, return policy, or Best Offer after a failed listing
+  now takes effect on the retry. The one Update live listing
+  button now also updates the price and title on a listing that
+  is already live."
+- Release note: build.gradle.kts must be bumped to 70/1.69 in
+  the code commit (check 21 guards it). Release order is the v59
+  order (tag first, wait for CI to publish the asset, only then
+  commit version.json).

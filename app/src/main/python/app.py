@@ -1282,6 +1282,62 @@ def _best_offer_terms(enabled, decline_raw, accept_raw, price_val):
     return terms, None
 
 
+def _canonical_money_value(raw):
+    """v70: canonical money string for offer snapshot comparisons.
+
+    The createOffer payload formats the price with "%.2f"; recording
+    and comparing that same form means 10, "10.0", and "10.00" are
+    one value, while a real price change is always caught. Returns
+    None for a blank or invalid value.
+    """
+    value = _parse_money(raw)
+    return f"{value:.2f}" if value is not None else None
+
+
+def _offer_description_hash(text):
+    """v70: hash of the listingDescription actually sent in an offer.
+
+    The description can be long, so the draft records its sha256
+    (the v57 photo-hash precedent) instead of another copy of the
+    words. Any edit to the description, including the condition
+    note built into it, changes the hash.
+    """
+    return hashlib.sha256(str(text or "").encode("utf-8")).hexdigest()
+
+
+def _canonical_best_offer_terms(terms):
+    """v70: canonical Best Offer terms for snapshot comparisons.
+
+    None is the off state and is a real recorded value, distinct
+    from an old draft that recorded nothing. A present terms dict
+    is reduced to the enabled flag plus canonical auto prices, so
+    key order and money formatting cannot cause a false discard.
+    False marks a malformed value; it never equals a valid current
+    value, so a corrupt record discards instead of reusing blindly.
+    """
+    if terms is None:
+        return None
+    if not isinstance(terms, dict):
+        return False
+    if terms.get("bestOfferEnabled") is False:
+        return None
+    out = {"bestOfferEnabled": True}
+    for key in ("autoDeclinePrice", "autoAcceptPrice"):
+        raw = terms.get(key)
+        if raw is None:
+            continue
+        if not isinstance(raw, dict):
+            return False
+        value = _canonical_money_value(raw.get("value"))
+        if value is None:
+            return False
+        out[key] = {
+            "currency": str(raw.get("currency") or "USD").strip().upper(),
+            "value": value,
+        }
+    return out
+
+
 @app.route("/api/ebay/status")
 def api_ebay_status():
     toks = _load_ebay_tokens()
@@ -1956,6 +2012,15 @@ def _discard_offer(d, token):
     # v69: same for the recorded category, so a later category change
     # is judged against the new offer, not a discarded one.
     d.pop("ebay_offer_category", None)
+    # v70: same for price, description, payment policy, return
+    # policy, and Best Offer terms. The Best Offer key is popped
+    # even when its recorded value is None (off), so a discarded
+    # offer cannot leave an off record behind for the next offer.
+    d.pop("ebay_offer_price", None)
+    d.pop("ebay_offer_description_hash", None)
+    d.pop("ebay_offer_payment_id", None)
+    d.pop("ebay_offer_return_id", None)
+    d.pop("ebay_offer_best_offer_terms", None)
     _save_draft(d)
 
 
@@ -2358,6 +2423,49 @@ def _do_publish(d, f, ship_from=None):
     if offer_id and recorded_category and recorded_category != category_id:
         _discard_offer(d, token)
         offer_id = None
+    # v70: the same snapshot rule for the five offer fields that
+    # still lacked one. A saved offer predates a change to any of
+    # them, and eBay publishes the saved state, so reusing it would
+    # publish the old price, description, payment policy, return
+    # policy, or Best Offer terms instead of the current ones.
+    # Drafts saved before v70 carry none of these records, so each
+    # comparison is skipped and reuse is preserved, exactly as the
+    # v34/v35/v63/v69 rules treat their own missing records.
+    current_price = _canonical_money_value(f.get("price_val"))
+    recorded_price = _canonical_money_value(d.get("ebay_offer_price"))
+    if (offer_id and "ebay_offer_price" in d
+            and recorded_price != current_price):
+        _discard_offer(d, token)
+        offer_id = None
+    current_description_hash = _offer_description_hash(desc_html or title)
+    recorded_description_hash = (
+        d.get("ebay_offer_description_hash") or "").strip()
+    if (offer_id and "ebay_offer_description_hash" in d
+            and recorded_description_hash != current_description_hash):
+        _discard_offer(d, token)
+        offer_id = None
+    recorded_payment = (d.get("ebay_offer_payment_id") or "").strip()
+    if (offer_id and "ebay_offer_payment_id" in d
+            and recorded_payment != payment_id):
+        _discard_offer(d, token)
+        offer_id = None
+    recorded_return = (d.get("ebay_offer_return_id") or "").strip()
+    if (offer_id and "ebay_offer_return_id" in d
+            and recorded_return != return_id):
+        _discard_offer(d, token)
+        offer_id = None
+    # Best Offer off is recorded as None, so presence of the key is
+    # the signal: an old draft with no key keeps reuse, while a
+    # recorded off state discards when Best Offer is turned on (and
+    # a recorded on state discards when it is turned off).
+    if offer_id and "ebay_offer_best_offer_terms" in d:
+        recorded_terms = _canonical_best_offer_terms(
+            d.get("ebay_offer_best_offer_terms"))
+        current_terms = _canonical_best_offer_terms(
+            f.get("best_offer_terms"))
+        if recorded_terms != current_terms:
+            _discard_offer(d, token)
+            offer_id = None
     # v63: a reused offer (25002 below) publishes its own saved
     # quantity, not the requested one — the finalize records that
     # instead, so the draft never claims a quantity eBay does not
@@ -2406,6 +2514,18 @@ def _do_publish(d, f, ship_from=None):
             # v69: same for the category, so a later category change
             # discards it instead of publishing the old category.
             d["ebay_offer_category"] = category_id
+            # v70: same for the remaining offer fields, recording
+            # exactly what was sent above (price in its canonical
+            # form, the description as a hash, the policy ids after
+            # the .env fallback, and Best Offer terms including the
+            # off state), so a later change to any of them discards
+            # this offer instead of publishing its old snapshot.
+            d["ebay_offer_price"] = current_price
+            d["ebay_offer_description_hash"] = current_description_hash
+            d["ebay_offer_payment_id"] = payment_id
+            d["ebay_offer_return_id"] = return_id
+            d["ebay_offer_best_offer_terms"] = (
+                _canonical_best_offer_terms(f.get("best_offer_terms")))
         except RuntimeError as exc:
             # v30 (audit F3): if eBay says an offer already exists for this
             # SKU (25002-style), reuse it instead of failing the retry.
@@ -2432,11 +2552,27 @@ def _do_publish(d, f, ship_from=None):
             # When eBay does not report it, leave any recorded value
             # untouched rather than guessing.
             if offers and isinstance(offers[0], dict):
-                _lp = offers[0].get("listingPolicies") or {}
+                _lp = offers[0].get("listingPolicies")
                 if isinstance(_lp, dict):
                     _rp = str(_lp.get("fulfillmentPolicyId") or "").strip()
                     if _rp:
                         d["ebay_offer_fulfillment_id"] = _rp
+                    # v70: same for the payment and return policies
+                    # eBay reports on the reused offer.
+                    _pay = str(_lp.get("paymentPolicyId") or "").strip()
+                    if _pay:
+                        d["ebay_offer_payment_id"] = _pay
+                    _ret = str(_lp.get("returnPolicyId") or "").strip()
+                    if _ret:
+                        d["ebay_offer_return_id"] = _ret
+                    # v70: Best Offer terms as eBay reports them.
+                    # No bestOfferTerms inside listingPolicies is
+                    # the off state, recorded as None; a malformed
+                    # value leaves any recorded value untouched.
+                    _terms = _canonical_best_offer_terms(
+                        _lp.get("bestOfferTerms"))
+                    if _terms is not False:
+                        d["ebay_offer_best_offer_terms"] = _terms
                 # v63: same for the reused offer's quantity.
                 _aq = offers[0].get("availableQuantity")
                 if isinstance(_aq, int) and _aq >= 1:
@@ -2449,6 +2585,22 @@ def _do_publish(d, f, ship_from=None):
                 _cat = str(offers[0].get("categoryId") or "").strip()
                 if _cat:
                     d["ebay_offer_category"] = _cat
+                # v70: same for the reused offer's price and
+                # description, when eBay reports them. When eBay
+                # does not report a field, leave any recorded value
+                # untouched rather than guessing.
+                _pricing = offers[0].get("pricingSummary")
+                if isinstance(_pricing, dict):
+                    _price = _pricing.get("price")
+                    if isinstance(_price, dict):
+                        _price_value = _canonical_money_value(
+                            _price.get("value"))
+                        if _price_value:
+                            d["ebay_offer_price"] = _price_value
+                if isinstance(offers[0].get("listingDescription"), str):
+                    d["ebay_offer_description_hash"] = (
+                        _offer_description_hash(
+                            offers[0]["listingDescription"]))
         # v30 (audit F3): persist the offer ID IMMEDIATELY, before publish,
         # so a publish failure cannot orphan the offer and block the retry.
         d["ebay_offer_id"] = offer_id
@@ -4651,16 +4803,15 @@ def _revise_quantity_eligible(d):
     return None
 
 
-def _revise_quantity_plan(d, token, requested):
-    """v63: the quantity-change plan. Reads the live offer for this
-    draft's SKU — the stored offer id first, the sku lookup when it
-    is missing or gone — and compares its availableQuantity with the
-    requested quantity. The listing shows the smaller of the inventory
-    item quantity and the offer quantity (eBay's two-level quantity
-    rule), so the update changes BOTH levels and the plan carries
-    both live objects. Returns a dict with the live quantity, the
-    requested quantity, the offer id, the live offer and item, an
-    unchanged flag, and the plain-words changes list."""
+def _revise_live_offer(d, token):
+    """v70: read the live offer for a listed draft.
+
+    The stored offer id is tried first, then the sku lookup when it
+    is missing or gone (the v63 quantity pattern, now shared by the
+    quantity and price parts). Returns (sku, offer_id, offer).
+    Raises RuntimeError with a plain message when eBay no longer
+    has the offer.
+    """
     sku = (d.get("ebay_sku") or ("la" + d["id"])).strip()
     offer_id = (d.get("ebay_offer_id") or "").strip()
     offer = None
@@ -4674,8 +4825,6 @@ def _revise_quantity_plan(d, token, requested):
             else:
                 raise
     if not isinstance(offer, dict) or not offer:
-        # The stored offer id is gone (or was never saved): fall back
-        # to the sku lookup, which lists the SKU's offers.
         try:
             found = _ebay_call("GET",
                                f"/sell/inventory/v1/offer?sku={sku}", token)
@@ -4698,18 +4847,21 @@ def _revise_quantity_plan(d, token, requested):
         raise RuntimeError(
             "eBay no longer has this listing's offer. It may have been "
             "ended or removed on eBay's side. Check Seller Hub.")
-    live = offer.get("availableQuantity")
-    if not isinstance(live, int):
-        try:
-            live = int(live)
-        except (TypeError, ValueError):
-            raise RuntimeError(
-                "eBay did not say how many this listing has. Try again.")
     offer_id = str(offer.get("offerId") or offer_id or "").strip()
     if not offer_id:
         raise RuntimeError(
             "eBay did not return an offer number for this listing. "
             "Check Seller Hub.")
+    return sku, offer_id, offer
+
+
+def _revise_live_item(d, token, sku=None):
+    """v70: read the live inventory item for a listed draft.
+
+    Shared by the quantity and title parts. Raises RuntimeError
+    with a plain message when eBay no longer has the item.
+    """
+    sku = (sku or d.get("ebay_sku") or ("la" + d["id"])).strip()
     try:
         item = _ebay_call("GET",
                           f"/sell/inventory/v1/inventory_item/{sku}", token)
@@ -4722,6 +4874,47 @@ def _revise_quantity_plan(d, token, requested):
     if not isinstance(item, dict):
         raise RuntimeError(
             "eBay returned something unexpected for this item. Try again.")
+    return item
+
+
+def _revise_price_request(raw):
+    """v70: a requested live price as (canonical string, error)."""
+    value = _canonical_money_value(raw)
+    if value is None:
+        return None, "Enter a price above $0 for the live listing."
+    return value, None
+
+
+def _revise_title_request(raw):
+    """v70: a requested live title as (title, error), capped at 80."""
+    title = str(raw or "").strip()
+    if not title:
+        return None, "Enter a title for the live listing."
+    if len(title) > 80:
+        return None, ("The title is over 80 characters. Shorten it to "
+                      "80 or fewer.")
+    return title, None
+
+
+def _revise_quantity_plan(d, token, requested):
+    """v63: the quantity-change plan. Reads the live offer for this
+    draft's SKU — the stored offer id first, the sku lookup when it
+    is missing or gone — and compares its availableQuantity with the
+    requested quantity. The listing shows the smaller of the inventory
+    item quantity and the offer quantity (eBay's two-level quantity
+    rule), so the update changes BOTH levels and the plan carries
+    both live objects. Returns a dict with the live quantity, the
+    requested quantity, the offer id, the live offer and item, an
+    unchanged flag, and the plain-words changes list."""
+    sku, offer_id, offer = _revise_live_offer(d, token)
+    live = offer.get("availableQuantity")
+    if not isinstance(live, int):
+        try:
+            live = int(live)
+        except (TypeError, ValueError):
+            raise RuntimeError(
+                "eBay did not say how many this listing has. Try again.")
+    item = _revise_live_item(d, token, sku)
     unchanged = (live == requested)
     if unchanged:
         changes = ["The live listing already has a quantity of %d." % live]
@@ -4732,32 +4925,82 @@ def _revise_quantity_plan(d, token, requested):
             "unchanged": unchanged, "changes": changes}
 
 
-def _offer_put_body(offer, quantity):
-    """v63: the body for PUT /sell/inventory/v1/offer/{offerId}.
+def _revise_price_plan(d, token, requested):
+    """v70: the price-change plan. Reads the live offer and compares
+    its pricingSummary price with the requested price, both in the
+    canonical money form, so the confirm card names the live price
+    as the from value and a stored number that drifted can never
+    silently change the listing. GET only."""
+    sku, offer_id, offer = _revise_live_offer(d, token)
+    pricing = offer.get("pricingSummary")
+    price = pricing.get("price") if isinstance(pricing, dict) else None
+    live = _canonical_money_value(
+        price.get("value") if isinstance(price, dict) else None)
+    if live is None:
+        raise RuntimeError(
+            "eBay did not say what price this listing has. Try again.")
+    unchanged = (live == requested)
+    if unchanged:
+        changes = ["The live listing already has a price of $%s." % live]
+    else:
+        changes = ["Price changes from $%s to $%s." % (live, requested)]
+    return {"sku": sku, "offer_id": offer_id, "offer": offer,
+            "live_price": live, "requested": requested,
+            "unchanged": unchanged, "changes": changes}
+
+
+def _revise_title_plan(d, token, requested):
+    """v70: the title-change plan. Reads the live inventory item and
+    compares product.title with the requested title, so the confirm
+    card names both titles before anything is sent. GET only."""
+    sku = (d.get("ebay_sku") or ("la" + d["id"])).strip()
+    item = _revise_live_item(d, token, sku)
+    product = item.get("product")
+    live = str(product.get("title") or "").strip() \
+        if isinstance(product, dict) else ""
+    unchanged = (live == requested)
+    if unchanged:
+        changes = ["The live listing already has this title."]
+    else:
+        changes = ['Title changes from "%s" to "%s".' % (live, requested)]
+    return {"sku": sku, "item": item, "live_title": live,
+            "requested": requested, "unchanged": unchanged,
+            "changes": changes}
+
+
+def _offer_put_body(offer, quantity=None, price=None):
+    """v63/v70: the body for PUT /sell/inventory/v1/offer/{offerId}.
     updateOffer replaces the whole offer, so every field the offer
-    was made with is required — a partial body with only
-    availableQuantity is not enough (eBay's updateOffer docs), and
-    for a published offer listingDescription is required too. Build
-    it from the live offer eBay just returned, swapping only the
-    quantity, so nothing else can drift. A required field missing
-    from eBay's own read fails plainly here, before anything is
-    sent, instead of eBay refusing a half-built offer. Read-only
-    fields (status, listingId) are never sent."""
+    was made with is required, and for a published offer
+    listingDescription is required too. Build it from the live offer
+    eBay just returned, swapping only the quantity and/or the price
+    the caller asked to change, so nothing else can drift. A
+    required field missing from eBay's own read fails plainly here,
+    before anything is sent, instead of eBay refusing a half-built
+    offer. Read-only fields (status, listingId) are never sent."""
     body = {}
     for k in ("offerId", "sku", "marketplaceId", "format", "categoryId",
-              "listingDescription", "listingPolicies", "pricingSummary",
+              "availableQuantity", "listingDescription",
+              "listingPolicies", "pricingSummary",
               "listingDuration", "merchantLocationKey", "charity", "tax"):
         if k in offer and offer[k] is not None:
             body[k] = offer[k]
-    body["availableQuantity"] = quantity
     body = json.loads(json.dumps(body))
+    if quantity is not None:
+        body["availableQuantity"] = quantity
+    if price is not None:
+        pricing = body.get("pricingSummary")
+        if not isinstance(pricing, dict):
+            pricing = {}
+        pricing["price"] = {"currency": "USD", "value": price}
+        body["pricingSummary"] = pricing
     missing = [k for k in ("sku", "marketplaceId", "format", "categoryId",
                            "listingDescription", "listingPolicies",
                            "pricingSummary") if k not in body]
     if missing:
         raise RuntimeError(
-            "eBay did not return the full listing, so the quantity "
-            "cannot be updated safely. Check Seller Hub.")
+            "eBay did not return the full listing, so it cannot be "
+            "updated safely. Check Seller Hub.")
     return body
 
 
@@ -4941,19 +5184,274 @@ def api_revise_quantity_execute(draft_id):
                     "message": result["message"]})
 
 
+def _apply_price_revise(d, token, requested):
+    """v70: run the price part of a live-listing update. Recomputes
+    the plan fresh, PUTs the offer back exactly as eBay returned it
+    with only pricingSummary.price swapped (updateOffer replaces
+    the whole offer, so the body is built from the live offer and
+    validated before anything is sent), then reads the offer back
+    to prove the new price took. Returns ok, unchanged, message or
+    error, live_price. A failure leaves the draft record untouched.
+    Used by the price-only endpoint and by the combined /revise
+    endpoint, where it runs last so it re-reads the offer after any
+    quantity change and cannot lose it."""
+    try:
+        plan = _revise_price_plan(d, token, requested)
+    except _NeedsScopeReconnect:
+        raise
+    except RuntimeError as exc:
+        _log_ebay_failure("revise-price plan", exc)
+        return {"ok": False, "error": str(exc)}
+    if plan["unchanged"]:
+        return {"ok": True, "unchanged": True,
+                "message": "The live listing already has a price "
+                           "of $%s." % plan["live_price"],
+                "live_price": plan["live_price"]}
+    try:
+        put_offer = _offer_put_body(plan["offer"], price=requested)
+    except RuntimeError as exc:
+        _log_ebay_failure("revise-price offer body", exc)
+        return {"ok": False, "error": str(exc)}
+    try:
+        _ebay_call("PUT",
+                   f"/sell/inventory/v1/offer/{plan['offer_id']}",
+                   token, put_offer)
+    except RuntimeError as exc:
+        _log_ebay_failure("revise-price offer put", exc)
+        return {"ok": False, "error": str(exc)}
+    try:
+        after = _ebay_call(
+            "GET", f"/sell/inventory/v1/offer/{plan['offer_id']}", token)
+    except RuntimeError as exc:
+        _log_ebay_failure("revise-price verify", exc)
+        return {"ok": False,
+                "error": "The update was sent but eBay could not "
+                         "confirm it. Check Seller Hub before "
+                         "trying again: " + str(exc)}
+    pricing = after.get("pricingSummary") if isinstance(after, dict) else None
+    price = pricing.get("price") if isinstance(pricing, dict) else None
+    after_price = _canonical_money_value(
+        price.get("value") if isinstance(price, dict) else None)
+    if after_price != requested:
+        app.logger.warning(
+            "revise-price verify mismatch draft=%s sku=%s expected=%s "
+            "got=%s", d["id"], plan["sku"], requested, after_price)
+        return {"ok": False,
+                "error": "eBay did not show the new price. "
+                         "Check the listing in Seller Hub before "
+                         "trying again."}
+    d["price"] = requested
+    d["ebay_offer_price"] = requested
+    _save_draft(d)
+    return {"ok": True, "unchanged": False,
+            "message": "The live listing now has a price of $%s."
+                       % requested,
+            "live_price": requested}
+
+
+@app.route("/api/drafts/<draft_id>/revise-price", methods=["GET"])
+def api_revise_price_preview(draft_id):
+    """v70: preview a price change for a listed draft. GET only."""
+    d = _load_draft(draft_id)
+    err = _revise_quantity_eligible(d)
+    if err:
+        return jsonify({"error": err[0]}), err[1]
+    requested, perr = _revise_price_request(request.args.get("price", ""))
+    if perr:
+        return jsonify({"error": perr}), 400
+    token, resp = _revise_token_or_response()
+    if resp is not None:
+        return resp
+    try:
+        plan = _revise_price_plan(d, token, requested)
+    except _NeedsScopeReconnect as exc:
+        return jsonify({"needs_scope_reconnect": True,
+                        "error": str(exc)}), 200
+    except RuntimeError as exc:
+        _log_ebay_failure("revise-price preview", exc)
+        return jsonify({"error": str(exc)}), 502
+    return jsonify({
+        "listing_id": d["ebay_listing_id"],
+        "listing_url": d.get("ebay_listing_url", ""),
+        "title": d.get("title", ""),
+        "live_price": plan["live_price"],
+        "requested_price": plan["requested"],
+        "unchanged": plan["unchanged"],
+        "changes": plan["changes"],
+    })
+
+
+@app.route("/api/drafts/<draft_id>/revise-price", methods=["POST"])
+def api_revise_price_execute(draft_id):
+    """v70: run the price change after the confirm screen. The plan
+    is recomputed fresh here, as the other single-part endpoints do."""
+    d = _load_draft(draft_id)
+    err = _revise_quantity_eligible(d)
+    if err:
+        return jsonify({"error": err[0]}), err[1]
+    body = request.get_json(silent=True) or {}
+    if not body.get("confirmed"):
+        return jsonify({"error": "Confirm the price update first."}), 400
+    requested, perr = _revise_price_request(body.get("price", ""))
+    if perr:
+        return jsonify({"error": perr}), 400
+    token, resp = _revise_token_or_response()
+    if resp is not None:
+        return resp
+    try:
+        result = _apply_price_revise(d, token, requested)
+    except _NeedsScopeReconnect as exc:
+        return jsonify({"needs_scope_reconnect": True,
+                        "error": str(exc)}), 200
+    if not result["ok"]:
+        return jsonify({"error": result["error"]}), 502
+    return jsonify({"ok": True,
+                    "unchanged": result["unchanged"],
+                    "listing_id": d["ebay_listing_id"],
+                    "listing_url": d.get("ebay_listing_url", ""),
+                    "live_price": result["live_price"],
+                    "message": result["message"]})
+
+
+def _apply_title_revise(d, token, requested):
+    """v70: run the title part of a live-listing update. Recomputes
+    the plan fresh, PUTs the inventory item back exactly as eBay
+    returned it with only product.title swapped (aspects, images,
+    condition, conditionDescription, and package ride along
+    untouched), then reads the item back to prove the new title
+    took. Returns ok, unchanged, message or error, live_title. A
+    failure leaves the draft record untouched. Used by the
+    title-only endpoint and by the combined /revise endpoint,
+    where it runs after the photos part so it re-reads the item
+    and cannot lose the new photos."""
+    try:
+        plan = _revise_title_plan(d, token, requested)
+    except _NeedsScopeReconnect:
+        raise
+    except RuntimeError as exc:
+        _log_ebay_failure("revise-title plan", exc)
+        return {"ok": False, "error": str(exc)}
+    if plan["unchanged"]:
+        return {"ok": True, "unchanged": True,
+                "message": "The live listing already has this title.",
+                "live_title": plan["live_title"]}
+    put_item = json.loads(json.dumps(plan["item"]))
+    product = put_item.get("product")
+    if not isinstance(product, dict):
+        product = {}
+    product["title"] = requested
+    put_item["product"] = product
+    try:
+        _ebay_call("PUT",
+                   f"/sell/inventory/v1/inventory_item/{plan['sku']}",
+                   token, put_item)
+    except RuntimeError as exc:
+        _log_ebay_failure("revise-title item put", exc)
+        return {"ok": False, "error": str(exc)}
+    try:
+        after = _ebay_call(
+            "GET", f"/sell/inventory/v1/inventory_item/{plan['sku']}",
+            token)
+    except RuntimeError as exc:
+        _log_ebay_failure("revise-title verify", exc)
+        return {"ok": False,
+                "error": "The update was sent but eBay could not "
+                         "confirm it. Check Seller Hub before "
+                         "trying again: " + str(exc)}
+    after_product = after.get("product") if isinstance(after, dict) else None
+    after_title = str(after_product.get("title") or "").strip() \
+        if isinstance(after_product, dict) else ""
+    if after_title != requested:
+        app.logger.warning(
+            "revise-title verify mismatch draft=%s sku=%s expected=%s "
+            "got=%s", d["id"], plan["sku"], requested, after_title)
+        return {"ok": False,
+                "error": "eBay did not show the new title. "
+                         "Check the listing in Seller Hub before "
+                         "trying again."}
+    d["title"] = requested
+    _save_draft(d)
+    return {"ok": True, "unchanged": False,
+            "message": "The live listing now has the new title.",
+            "live_title": requested}
+
+
+@app.route("/api/drafts/<draft_id>/revise-title", methods=["GET"])
+def api_revise_title_preview(draft_id):
+    """v70: preview a title change for a listed draft. GET only."""
+    d = _load_draft(draft_id)
+    err = _revise_quantity_eligible(d)
+    if err:
+        return jsonify({"error": err[0]}), err[1]
+    requested, terr = _revise_title_request(request.args.get("title", ""))
+    if terr:
+        return jsonify({"error": terr}), 400
+    token, resp = _revise_token_or_response()
+    if resp is not None:
+        return resp
+    try:
+        plan = _revise_title_plan(d, token, requested)
+    except _NeedsScopeReconnect as exc:
+        return jsonify({"needs_scope_reconnect": True,
+                        "error": str(exc)}), 200
+    except RuntimeError as exc:
+        _log_ebay_failure("revise-title preview", exc)
+        return jsonify({"error": str(exc)}), 502
+    return jsonify({
+        "listing_id": d["ebay_listing_id"],
+        "listing_url": d.get("ebay_listing_url", ""),
+        "title": d.get("title", ""),
+        "live_title": plan["live_title"],
+        "requested_title": plan["requested"],
+        "unchanged": plan["unchanged"],
+        "changes": plan["changes"],
+    })
+
+
+@app.route("/api/drafts/<draft_id>/revise-title", methods=["POST"])
+def api_revise_title_execute(draft_id):
+    """v70: run the title change after the confirm screen. The plan
+    is recomputed fresh here, as the other single-part endpoints do."""
+    d = _load_draft(draft_id)
+    err = _revise_quantity_eligible(d)
+    if err:
+        return jsonify({"error": err[0]}), err[1]
+    body = request.get_json(silent=True) or {}
+    if not body.get("confirmed"):
+        return jsonify({"error": "Confirm the title update first."}), 400
+    requested, terr = _revise_title_request(body.get("title", ""))
+    if terr:
+        return jsonify({"error": terr}), 400
+    token, resp = _revise_token_or_response()
+    if resp is not None:
+        return resp
+    try:
+        result = _apply_title_revise(d, token, requested)
+    except _NeedsScopeReconnect as exc:
+        return jsonify({"needs_scope_reconnect": True,
+                        "error": str(exc)}), 200
+    if not result["ok"]:
+        return jsonify({"error": result["error"]}), 502
+    return jsonify({"ok": True,
+                    "unchanged": result["unchanged"],
+                    "listing_id": d["ebay_listing_id"],
+                    "listing_url": d.get("ebay_listing_url", ""),
+                    "live_title": result["live_title"],
+                    "message": result["message"]})
+
+
 @app.route("/api/drafts/<draft_id>/revise", methods=["GET"])
 def api_revise_preview(draft_id):
-    """v64: preview the combined live-listing update — photos and
-    quantity in one plan, one confirm card. GET only: nothing is sent
-    to eBay beyond reading the live item and offer. Each part is
-    planned on its own, so a part that cannot be planned (a photo
-    file missing from this phone, for example) is reported as that
-    part's error and the other part still plans. When both parts fail,
-    the first error answers with a 502, as the single-part previews
-    do. Eligibility is the quantity check (a listed draft with an
-    offer) — the photos part needs no separate gate, since a draft
-    with no photos simply reports that instead of blocking the
-    quantity part."""
+    """v64/v70: preview the combined live-listing update: photos,
+    quantity, price, and title in one plan, one confirm card. GET
+    only: nothing is sent to eBay beyond reading the live item and
+    offer. Each part is planned on its own, so a part that cannot
+    be planned (a photo file missing from this phone, for example)
+    is reported as that part's error and the other parts still
+    plan. When every part fails, the first error answers with a
+    502, as the single-part previews do. Price and title default
+    to the draft's saved fields when the client does not send
+    them, so an older client still previews the same update."""
     d = _load_draft(draft_id)
     err = _revise_quantity_eligible(d)
     if err:
@@ -4961,12 +5459,28 @@ def api_revise_preview(draft_id):
     requested, qerr = _parse_quantity(request.args.get("quantity", ""))
     if qerr:
         return jsonify({"error": qerr}), 400
+    price_raw = request.args.get("price")
+    if price_raw is None:
+        price_raw = d.get("price", "")
+    requested_price, perr = _revise_price_request(price_raw)
+    if perr:
+        return jsonify({"error": perr}), 400
+    title_raw = request.args.get("title")
+    if title_raw is None:
+        title_raw = d.get("title", "")
+    requested_title, terr = _revise_title_request(title_raw)
+    if terr:
+        return jsonify({"error": terr}), 400
     token, resp = _revise_token_or_response()
     if resp is not None:
         return resp
     photos = {"changes": [], "unchanged": True, "error": None}
     quantity = {"changes": [], "unchanged": True, "error": None,
                 "live_quantity": None, "requested_quantity": requested}
+    price = {"changes": [], "unchanged": True, "error": None,
+             "live_price": None, "requested_price": requested_price}
+    title = {"changes": [], "unchanged": True, "error": None,
+             "live_title": None, "requested_title": requested_title}
     try:
         plan = _revise_photo_plan(d, token)
         photos["changes"] = plan["changes"]
@@ -4988,27 +5502,58 @@ def api_revise_preview(draft_id):
     except RuntimeError as exc:
         _log_ebay_failure("revise preview quantity", exc)
         quantity["error"] = str(exc)
-    if photos["error"] and quantity["error"]:
+    try:
+        pplan = _revise_price_plan(d, token, requested_price)
+        price["changes"] = pplan["changes"]
+        price["unchanged"] = pplan["unchanged"]
+        price["live_price"] = pplan["live_price"]
+    except _NeedsScopeReconnect as exc:
+        return jsonify({"needs_scope_reconnect": True,
+                        "error": str(exc)}), 200
+    except RuntimeError as exc:
+        _log_ebay_failure("revise preview price", exc)
+        price["error"] = str(exc)
+    try:
+        tplan = _revise_title_plan(d, token, requested_title)
+        title["changes"] = tplan["changes"]
+        title["unchanged"] = tplan["unchanged"]
+        title["live_title"] = tplan["live_title"]
+    except _NeedsScopeReconnect as exc:
+        return jsonify({"needs_scope_reconnect": True,
+                        "error": str(exc)}), 200
+    except RuntimeError as exc:
+        _log_ebay_failure("revise preview title", exc)
+        title["error"] = str(exc)
+    parts = (("Photos", photos), ("Quantity", quantity),
+             ("Price", price), ("Title", title))
+    if all(part["error"] for _name, part in parts):
         return jsonify({"error": photos["error"]}), 502
-    changes = list(photos["changes"]) + list(quantity["changes"])
-    if photos["error"]:
-        note = "Photos could not be checked: " + photos["error"]
-        if not quantity["unchanged"] and not quantity["error"]:
-            note += " Only the quantity will change."
-        changes.append(note)
-    if quantity["error"]:
-        note = "Quantity could not be checked: " + quantity["error"]
-        if not photos["unchanged"] and not photos["error"]:
-            note += " Only the photos will change."
-        changes.append(note)
-    unchanged = (photos["unchanged"] and quantity["unchanged"]
-                 and not photos["error"] and not quantity["error"])
+    changes = (list(photos["changes"]) + list(quantity["changes"])
+               + list(price["changes"]) + list(title["changes"]))
+    changing = [name.lower() for name, part in parts
+                if not part["unchanged"] and not part["error"]]
+    for name, part in parts:
+        if part["error"]:
+            note = "%s could not be checked: %s" % (name, part["error"])
+            others = [n for n in changing if n != name.lower()]
+            if others:
+                if len(others) == 1:
+                    note += " Only the %s will change." % others[0]
+                else:
+                    note += (" Only the %s will change."
+                             % ", ".join(others[:-1])
+                             + " and " + others[-1])
+            changes.append(note)
+    unchanged = all(part["unchanged"] and not part["error"]
+                    for _name, part in parts)
     return jsonify({
         "listing_id": d["ebay_listing_id"],
         "listing_url": d.get("ebay_listing_url", ""),
         "title": d.get("title", ""),
         "photos": photos,
         "quantity": quantity,
+        "price": price,
+        "title_part": title,
         "unchanged": unchanged,
         "changes": changes,
     })
@@ -5016,21 +5561,22 @@ def api_revise_preview(draft_id):
 
 @app.route("/api/drafts/<draft_id>/revise", methods=["POST"])
 def api_revise_execute(draft_id):
-    """v64: run the combined live-listing update after the one confirm
-    card. The plan is recomputed fresh here — the client sends only
-    its agreement and the wanted quantity, never the plan — so a stale
-    preview cannot send a stale update. Photos run first, then
-    quantity: each part re-reads live state before writing, so the
-    photos PUT (which carries the whole item body) runs before the
-    quantity change exists and can never overwrite it, and the
-    quantity part then re-reads after the photos PUT. A part that
-    fails does not stop the other part; the answer names each part's
-    result, and the draft record updates only for the part that
-    actually succeeded — a failed part is never claimed. Title, price,
-    policies, and shipping stay untouched. No new offer, no
-    re-publish. A scope shortfall is the one exception to running
-    both parts: it means the sign-in itself is short a permission, so
-    the flag answers at once, as the single-part endpoints do."""
+    """v64/v70: run the combined live-listing update after the one
+    confirm card. The plan is recomputed fresh here: the client
+    sends only its agreement and the wanted quantity, price, and
+    title, never the plan, so a stale preview cannot send a stale
+    update. Order is photos, title, quantity, price. Each part
+    re-reads live state before writing, so a part that carries a
+    whole item or offer body can never overwrite an earlier part:
+    the title part re-reads after the photos PUT, the quantity
+    part re-reads after the title PUT, and the price part re-reads
+    the offer after the quantity PUT. A part that fails does not
+    stop the other parts; the answer names each part's result,
+    and the draft record updates only for a part that actually
+    succeeded. No new offer, no re-publish. A scope shortfall is
+    the one exception to running every part: it means the sign-in
+    itself is short a permission, so the flag answers at once, as
+    the single-part endpoints do."""
     d = _load_draft(draft_id)
     err = _revise_quantity_eligible(d)
     if err:
@@ -5041,6 +5587,18 @@ def api_revise_execute(draft_id):
     requested, qerr = _parse_quantity(body.get("quantity", ""))
     if qerr:
         return jsonify({"error": qerr}), 400
+    price_raw = body.get("price")
+    if price_raw is None:
+        price_raw = d.get("price", "")
+    requested_price, perr = _revise_price_request(price_raw)
+    if perr:
+        return jsonify({"error": perr}), 400
+    title_raw = body.get("title")
+    if title_raw is None:
+        title_raw = d.get("title", "")
+    requested_title, terr = _revise_title_request(title_raw)
+    if terr:
+        return jsonify({"error": terr}), 400
     token, resp = _revise_token_or_response()
     if resp is not None:
         return resp
@@ -5050,7 +5608,17 @@ def api_revise_execute(draft_id):
         return jsonify({"needs_scope_reconnect": True,
                         "error": str(exc)}), 200
     try:
+        title = _apply_title_revise(d, token, requested_title)
+    except _NeedsScopeReconnect as exc:
+        return jsonify({"needs_scope_reconnect": True,
+                        "error": str(exc)}), 200
+    try:
         quantity = _apply_quantity_revise(d, token, requested)
+    except _NeedsScopeReconnect as exc:
+        return jsonify({"needs_scope_reconnect": True,
+                        "error": str(exc)}), 200
+    try:
+        price = _apply_price_revise(d, token, requested_price)
     except _NeedsScopeReconnect as exc:
         return jsonify({"needs_scope_reconnect": True,
                         "error": str(exc)}), 200
@@ -5069,6 +5637,17 @@ def api_revise_execute(draft_id):
                         % quantity["live_quantity"])
     else:
         failed.append("the quantity did not change: " + quantity["error"])
+    if price["ok"]:
+        if not price["unchanged"]:
+            done.append("The live listing now has a price of $%s."
+                        % price["live_price"])
+    else:
+        failed.append("the price did not change: " + price["error"])
+    if title["ok"]:
+        if not title["unchanged"]:
+            done.append("The live listing now has the new title.")
+    else:
+        failed.append("the title did not change: " + title["error"])
     if done and not failed:
         message = " ".join(done)
     elif done and failed:
@@ -5076,15 +5655,17 @@ def api_revise_execute(draft_id):
     elif failed:
         message = "Nothing changed: " + "; ".join(failed) + "."
     else:
-        message = "Nothing to change. The live listing already shows " \
-                  "these photos and has a quantity of %d." \
-                  % quantity["live_quantity"]
-    result = {"photos": photos, "quantity": quantity,
+        message = ("Nothing to change. The live listing already shows "
+                   "these photos, has a quantity of %d, has a price "
+                   "of $%s, and already has this title."
+                   % (quantity["live_quantity"], price["live_price"]))
+    result = {"photos": photos, "quantity": quantity, "price": price,
+              "title_part": title,
               "listing_id": d["ebay_listing_id"],
               "listing_url": d.get("ebay_listing_url", ""),
               "message": message}
     if failed and not done:
-        # Both parts failed: a 502, as the single-part endpoints
+        # Every part failed: a 502, as the single-part endpoints
         # answer, with the per-part detail attached.
         result["ok"] = False
         return jsonify(dict(result, error=message)), 502

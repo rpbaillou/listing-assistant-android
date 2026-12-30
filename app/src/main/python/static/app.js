@@ -2295,7 +2295,7 @@ function makeDraftRow(d) {
      drafts get an Update button instead — it opens the draft on
      the listing page, where the Update live listing button lives. v64:
      the row button reads Update listing (one button, one card on the
-     listing page — the photos and quantity updates merged). v49: no
+     listing page, covering photos, quantity, price, and title). v49: no
      "Listed on eBay" pill on any row — listed rows live ONLY in the
      bottom "Listed on eBay" section, so a pill inside the Drafts
      section would be a lie; Delete is a grey button with a trash
@@ -2349,8 +2349,8 @@ function makeDraftRow(d) {
       /* v57: a listed draft opens on the listing page, where the photo
          grid, the v56 editor and the Update live listing button live —
          the same destination as Open, named for the job. v64: the
-         button is Update listing (one button covers photos and
-         quantity now). */
+         button is Update listing. v70: that one button covers
+         photos, quantity, price, and title. */
       const { draft: full } = await api("/api/drafts/" + d.id);
       loadDraftIntoForm(full);
       await prefillListing();
@@ -3609,7 +3609,9 @@ function hideReviseMsg() {
    the "from" value, so a stored number that drifted (a sale, for
    example) can never silently change the listing. v64: one button,
    one card — the two update buttons merged into a single Update live
-   listing that plans and confirms both parts together. */
+   listing that plans and confirms every part together. v70: price
+   and title joined the same button and card, read from the price
+   and title fields already on this page. */
 $("btn-update-listing").addEventListener("click", async () => {
   hideReviseMsg();
   if (!draft) return;
@@ -3623,11 +3625,32 @@ $("btn-update-listing").addEventListener("click", async () => {
     el.classList.remove("hidden");
     return;
   }
+  const price = $("f-price").value.trim();
+  if (!price || !(parseFloat(price) > 0)) {
+    const el = $("revise-error");
+    el.textContent = "Enter a price above $0 for the live listing.";
+    el.classList.remove("hidden");
+    return;
+  }
+  const title = $("f-title").value.trim();
+  if (!title) {
+    const el = $("revise-error");
+    el.textContent = "Enter a title for the live listing.";
+    el.classList.remove("hidden");
+    return;
+  }
+  if (title.length > 80) {
+    const el = $("revise-error");
+    el.textContent = "The title is over 80 characters. Shorten it to 80 or fewer.";
+    el.classList.remove("hidden");
+    return;
+  }
   const btn = $("btn-update-listing");
   btn.disabled = true;
   try {
+    const qs = new URLSearchParams({ quantity: qty, price, title });
     const plan = await api("/api/drafts/" + draft.id +
-                           "/revise?quantity=" + qty);
+                           "/revise?" + qs.toString());
     if (plan.needs_scope_reconnect) {
       const el = $("revise-error");
       el.textContent = plan.error || "The app needs one new permission to read your shipping policies.";
@@ -3639,7 +3662,7 @@ $("btn-update-listing").addEventListener("click", async () => {
     if (plan.unchanged) {
       const ok = $("revise-ok");
       ok.textContent = (plan.changes || []).join(" ") ||
-        "Nothing to change. The live listing already shows these photos.";
+        "Nothing to change. The live listing already matches.";
       ok.classList.remove("hidden");
       return;
     }
@@ -3672,13 +3695,33 @@ $("btn-revise-cancel").addEventListener("click", () => {
 
 $("btn-revise-confirm").addEventListener("click", async () => {
   if (!draft) return;
-  /* The quantity is read fresh here, not from the preview: the server
-     recomputes the plan from this value, so a change typed while the
-     card was open is still correct. */
+  /* The quantity, price, and title are read fresh here, not from
+     the preview: the server recomputes the plan from these values,
+     so a change typed while the card was open is still correct. */
   const qty = parseQuantity($("f-quantity").value);
   if (qty === null) {
     const el = $("revise-error");
     el.textContent = "Enter a whole number of 1 or more for the quantity.";
+    el.classList.remove("hidden");
+    return;
+  }
+  const price = $("f-price").value.trim();
+  if (!price || !(parseFloat(price) > 0)) {
+    const el = $("revise-error");
+    el.textContent = "Enter a price above $0 for the live listing.";
+    el.classList.remove("hidden");
+    return;
+  }
+  const title = $("f-title").value.trim();
+  if (!title) {
+    const el = $("revise-error");
+    el.textContent = "Enter a title for the live listing.";
+    el.classList.remove("hidden");
+    return;
+  }
+  if (title.length > 80) {
+    const el = $("revise-error");
+    el.textContent = "The title is over 80 characters. Shorten it to 80 or fewer.";
     el.classList.remove("hidden");
     return;
   }
@@ -3691,7 +3734,7 @@ $("btn-revise-confirm").addEventListener("click", async () => {
     const r = await api("/api/drafts/" + draft.id + "/revise", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ confirmed: true, quantity: qty }),
+      body: JSON.stringify({ confirmed: true, quantity: qty, price, title }),
     });
     if (r.needs_scope_reconnect) {
       const el = $("revise-error");
@@ -3708,6 +3751,8 @@ $("btn-revise-confirm").addEventListener("click", async () => {
        behind a success. */
     const photos = r.photos || {};
     const quantity = r.quantity || {};
+    const pricePart = r.price || {};
+    const titlePart = r.title_part || {};
     const okLines = [];
     const badLines = [];
     if (photos.ok && !photos.unchanged)
@@ -3721,6 +3766,17 @@ $("btn-revise-confirm").addEventListener("click", async () => {
     if (!quantity.ok)
       badLines.push("The quantity did not change: " +
                     (quantity.error || "unknown error"));
+    if (pricePart.ok && !pricePart.unchanged)
+      okLines.push("The live listing now has a price of $" +
+                   pricePart.live_price + ".");
+    if (!pricePart.ok)
+      badLines.push("The price did not change: " +
+                    (pricePart.error || "unknown error"));
+    if (titlePart.ok && !titlePart.unchanged)
+      okLines.push("The live listing now has the new title.");
+    if (!titlePart.ok)
+      badLines.push("The title did not change: " +
+                    (titlePart.error || "unknown error"));
     if (okLines.length) {
       const ok = $("revise-ok");
       ok.innerHTML = okLines.join(" ") +
